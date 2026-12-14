@@ -28,6 +28,7 @@ def test_attempt_is_durable_one_shot_and_preserves_existing_alarm(tmp_path):
     assert wake.read_text() == "123"
     assert rtc.attempt(tmp_path, wake, "boot", 1001) is None
     assert json.loads((tmp_path / "rtc-result.json").read_text()) == record
+    assert (tmp_path / "rtc-result.json").stat().st_mode & 0o777 == 0o640
     assert (tmp_path / "rtc-attempted").exists()
 
 

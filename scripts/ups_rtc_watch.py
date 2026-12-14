@@ -70,12 +70,13 @@ def telemetry_loss(path, now):
 
 def publish_result(state, record):
     temporary = state / "rtc-result.tmp"
-    with temporary.open("w", encoding="utf-8") as stream:
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o640)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        os.fchmod(stream.fileno(), 0o640)
         json.dump(record, stream)
         stream.write("\n")
         stream.flush()
         os.fsync(stream.fileno())
-    os.chmod(temporary, 0o644)
     os.replace(temporary, state / "rtc-result.json")
     _sync_directory(state)
     print("UPS_RTC_RESULT " + json.dumps(record), flush=True)
@@ -173,7 +174,7 @@ def report_boot(state, boot_id):
 
 
 def main():
-    STATE.mkdir(mode=0o755, parents=True, exist_ok=True)
+    STATE.mkdir(mode=0o750, parents=True, exist_ok=True)
     boot_id = BOOT.read_text(encoding="ascii").strip()
     report_boot(STATE, boot_id)
     with subprocess.Popen(
