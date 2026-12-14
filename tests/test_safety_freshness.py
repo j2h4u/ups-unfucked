@@ -473,6 +473,62 @@ def test_steady_state_recovery_before_derived_deadline_restores_fresh(
     assert not freshness.fail_safe_active
 
 
+def test_watchdog_survives_telemetry_loss_only_within_current_publication_grace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [0.0]
+    output = tmp_path / "ups.dev"
+    exporter = VirtualUpsExporter(
+        virtual_ups_path=output, max_publication_age_s=180.0, monotonic_clock=lambda: now[0]
+    )
+    exporter.handle_poll_failure(ConnectionError("cold start"))
+    assert not exporter.watchdog_healthy
+
+    _publish_online(exporter)
+    assert exporter.watchdog_healthy
+    for age in (36.0, 120.0, 179.0):
+        now[0] = age
+        assert exporter.handle_poll_failure(ConnectionError("NUT down")).state == (
+            PublicationFreshnessState.TEMPORARILY_UNAVAILABLE
+        )
+        assert exporter.watchdog_healthy
+
+    now[0] = 180.0
+    assert exporter.handle_poll_failure(ConnectionError("NUT down")).fail_safe_active
+    assert "ups.status: OB DISCHRG LB" in output.read_text()
+    assert not exporter.watchdog_healthy
+
+    _publish_online(exporter)
+    assert exporter.watchdog_healthy
+
+    def fail_write(*_args, **_kwargs):
+        raise OSError("EIO")
+
+    monkeypatch.setattr("src.virtual_ups_exporter._atomic_write_text", fail_write)
+    with pytest.raises(SafetyPublicationError):
+        _publish_online(exporter)
+    assert not exporter.watchdog_healthy
+
+
+def test_watchdog_rejects_previous_process_output_and_expired_current_output(
+    tmp_path: Path,
+) -> None:
+    now = [0.0]
+    output = tmp_path / "ups.dev"
+    output.write_text("ups.status: OL\n")
+    exporter = VirtualUpsExporter(
+        virtual_ups_path=output, max_publication_age_s=180.0, monotonic_clock=lambda: now[0]
+    )
+    exporter.handle_poll_failure(ConnectionError("cold start"))
+    assert not exporter.watchdog_healthy
+
+    _publish_online(exporter)
+    now[0] = 180.0
+    assert not exporter.watchdog_healthy
+    assert exporter.handle_poll_failure(ConnectionError("NUT down")).fail_safe_active
+
+
 def test_freshness_tracker_cold_start_expires_without_physical_publication() -> None:
     tracker = PublicationFreshnessTracker(
         initial_monotonic=10.0,

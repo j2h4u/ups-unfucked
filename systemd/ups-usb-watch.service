@@ -1,0 +1,10 @@
+[Unit]
+Description=Capture UPS USB evidence on safety-poll outages
+
+[Service]
+ExecStart=/usr/bin/python3 %h/repos/j2h4u/ups-battery-monitor/scripts/ups_usb_watch.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

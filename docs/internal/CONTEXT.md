@@ -11,6 +11,23 @@ The monitor reads NUT and publishes the safety projection before writing telemet
 does not invoke host shutdown; the guarded quick self-test is the only automatic NUT command, and
 `upsmon` owns host shutdown. A publication failure invalidates stale output and stops the daemon.
 
+The systemd watchdog remains active during a bounded grace after a successful
+publication while the monitor loop is responsive. It stops refreshing once that
+publication is stale or fails; it does not mask a stuck loop.
+
+`systemd/ups-usb-watch.service` is a separate, optional systemd user unit. It
+listens to `ups-battery-monitor.service` journal messages and records USB
+evidence on a failed safety poll and the first successful recovery (including
+after a monitor restart). Its snapshot contains metadata for matching USB
+`0764:0501` device nodes and the NUT driver process identity, not raw driver or
+libusb errors. It does not access the UPS through NUT, change the driver, or
+attempt USB repair. Reading the monitor journal requires permission to run
+`journalctl -u ups-battery-monitor.service`.
+
+Timestamps are UTC. Correlate them with privileged kernel logs and
+`nut-driver@cyberpower.service` logs separately; the watcher does not collect
+either log stream.
+
 ## Durable data
 
 The raw stream is `~/.local/state/ups-battery-monitor/telemetry.jsonl`. Its exact eight-field
