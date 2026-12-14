@@ -3,14 +3,31 @@
 import logging
 import queue
 import subprocess
-import threading
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
+from src.adapters.telemetry_jsonl import TelemetryJsonlWriter
 from src.adapters.telemetry_jsonl import read as read_telemetry
+from src.monitor_config import Config
 
 logger = logging.getLogger("ups-battery-monitor")
+
+
+def record_due_self_test(
+    config: Config, writer: TelemetryJsonlWriter, now: datetime, allowed: Callable[[], bool]
+) -> bool:
+    if (config.ups_name, config.nut_host, config.nut_port) != ("cyberpower", "localhost", 3493):
+        return False
+    cutoff = now - timedelta(days=14)
+    if (
+        has_recent_quick_test_or_blackout(config.model_dir / "telemetry.jsonl", cutoff)
+        or writer.recent_self_test_attempt(cutoff)
+        or not allowed()
+    ):
+        return False
+    writer.record_self_test_attempt(now)
+    return True
 
 
 def has_recent_quick_test_or_blackout(path: Path, cutoff: datetime) -> bool:
@@ -35,18 +52,10 @@ class SelfTestDispatch:
         self.in_flight = False
         self.attribution_allowed = False
 
-    def start(self, command: Callable[[], None], *, asynchronous: bool) -> None:
+    def start(self, command: Callable[[], None]) -> None:
         self.in_flight = True
         self.attribution_allowed = True
-        if not asynchronous:
-            self._run(command)
-            return
-        try:
-            threading.Thread(target=self._run, args=(command,), daemon=True).start()
-        except RuntimeError:
-            self.in_flight = False
-            self.attribution_allowed = False
-            logger.warning("Quick UPS self-test skipped: cannot start command worker")
+        self._run(command)
 
     def _run(self, command: Callable[[], None]) -> None:
         try:

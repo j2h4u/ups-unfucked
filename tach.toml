@@ -13,9 +13,11 @@ depends_on = [
     "src.adapters.telemetry_jsonl",
     "src.adapters.model_owner",
     "src.adapters.nut_telemetry",
+    "src.background_storage",
     "src.application",
     "src.domain",
     "src.ema_filter",
+    "src.latch_storage",
     "src.monitor_config",
     "src.nut_client",
     "src.self_test_dispatch",
@@ -24,8 +26,18 @@ depends_on = [
 layer = "composition"
 
 [[modules]]
+path = "src.latch_storage"
+depends_on = ["src.application", "src.virtual_ups_exporter"]
+layer = "composition"
+
+[[modules]]
+path = "src.background_storage"
+depends_on = []
+layer = "composition"
+
+[[modules]]
 path = "src.self_test_dispatch"
-depends_on = ["src.adapters.telemetry_jsonl"]
+depends_on = ["src.adapters.telemetry_jsonl", "src.monitor_config"]
 layer = "composition"
 
 [[modules]]

@@ -1,0 +1,108 @@
+"""The production loop keeps publishing while durable storage is stalled."""
+
+import json
+import threading
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from src.adapters.telemetry_jsonl import TelemetryJsonlWriter
+from src.monitor import MonitorDaemon, RuntimeClocks, RuntimeDependencies
+from src.monitor_config import Config
+from tests.test_runtime_cutover import _Model, _observation, _Publisher, _Telemetry
+
+
+def _block_storage(writer, monkeypatch, blocked_method, count):
+    entered = threading.Event()
+    release = threading.Event()
+    drained = threading.Event()
+    original_blocked = getattr(writer, blocked_method)
+    original_write = writer.write
+    writes = [0]
+
+    def block(*args, **kwargs):
+        entered.set()
+        assert release.wait(10), "test did not release storage"
+        return original_blocked(*args, **kwargs)
+
+    def write(*args, **kwargs):
+        result = (block if blocked_method == "write" else original_write)(*args, **kwargs)
+        writes[0] += 1
+        if writes[0] == count:
+            drained.set()
+        return result
+
+    monkeypatch.setattr(writer, "write", write)
+    if blocked_method != "write":
+        monkeypatch.setattr(writer, blocked_method, block)
+    return entered, release, drained
+
+
+@pytest.mark.parametrize("blocked_method", ["write", "read_feedback_records"])
+def test_run_keeps_safety_and_watchdog_live_during_long_storage_stall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocked_method: str
+) -> None:
+    count = 301
+    polls_done = threading.Event()
+    resume = threading.Event()
+    now = [0.0]
+    notifications: list[str] = []
+    observations = tuple(
+        replace(
+            _observation("OB DISCHRG LB", 5.0, monotonic_ns=i * 1_000_000_000, wall_offset_sec=i),
+            battery_voltage_v=13.3 if i == 0 else 10.0,
+            input_voltage_v=0.0,
+        )
+        for i in range(count)
+    )
+    writer = TelemetryJsonlWriter(tmp_path)
+    entered, release, drained = _block_storage(writer, monkeypatch, blocked_method, count)
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+        if now[0] == 1:
+            assert entered.wait(2), "storage worker did not start"
+        if now[0] == count:
+            polls_done.set()
+            assert resume.wait(10), "test did not resume daemon"
+
+    publisher = _Publisher()
+    daemon = MonitorDaemon(
+        Config(model_dir=tmp_path),
+        RuntimeDependencies(_Telemetry(observations), _Model(), publisher, writer),
+        clocks=RuntimeClocks(lambda: now[0], sleep, notifications.append),
+    )
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            daemon.run()
+        except BaseException as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+        assert entered.wait(2)
+        assert polls_done.wait(3), "storage stalled the production safety loop"
+        assert len(publisher.publications) == count
+        assert publisher.publications[0].virtual_status_token == "OB DISCHRG"
+        assert publisher.publications[-1].virtual_status_token == "OB DISCHRG LB"
+        assert notifications.count("READY=1") == 1
+        assert notifications.count("WATCHDOG=1") == count
+        release.set()
+        assert drained.wait(8), "queued observations were not drained"
+        rows = [
+            json.loads(line) for line in (tmp_path / "telemetry.jsonl").read_text().splitlines()
+        ]
+        assert len(rows) == count
+        assert [row["at"] for row in rows] == sorted(row["at"] for row in rows)
+        assert len({row["at"] for row in rows}) == count
+    finally:
+        daemon.request_stop()
+        release.set()
+        resume.set()
+        thread.join(5)
+    assert not thread.is_alive()
+    assert not errors
