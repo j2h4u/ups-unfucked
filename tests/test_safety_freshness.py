@@ -665,7 +665,7 @@ def test_alarm_during_cleanup_preserves_primary_write_failure(tmp_path: Path, mo
 
     def alarm_on_owned_temp(path: Path, *, missing_ok: bool = False) -> None:
         if path.parent == tmp_path and path.name.startswith(f".{output.name}."):
-            os.kill(os.getpid(), signal.SIGALRM)
+            signal.raise_signal(signal.SIGALRM)
         original_unlink(path, missing_ok=missing_ok)
 
     def fail_sync(_descriptor: int) -> None:
