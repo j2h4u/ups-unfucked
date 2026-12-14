@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Print natural physical blackouts reconstructed from raw telemetry."""
+"""Print recorded blackouts and unclassified discharges from UPS history."""
 
 import argparse
 import json
