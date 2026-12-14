@@ -17,15 +17,17 @@ def test_installer_requires_runtime_python_313_before_mutations() -> None:
 def _private_state_helper() -> str:
     source = INSTALL.read_text()
     start = source.index("ensure_private_state() {")
-    end = source.index("\nTRANSACTION_ROOT=", start)
+    end = source.index('\nif [[ "$DRY_RUN" == "yes" ]]; then\n    ensure_private_state', start)
     return source[start:end]
 
 
 def _transaction_helpers() -> str:
     source = INSTALL.read_text()
+    bounded_start = source.index("bounded_restart() {")
+    bounded_end = source.index("\n# === PREREQUISITE", bounded_start)
     start = source.index("assert_restore_target_safe() {")
     end = source.index("\ntrap finish_transaction EXIT", start)
-    return source[start:end]
+    return source[bounded_start:bounded_end] + "\n" + source[start:end]
 
 
 def _render_helper() -> str:
@@ -46,6 +48,7 @@ def _run_helper(
     command = f"""
 set -euo pipefail
 DRY_RUN={"yes" if dry_run else "no"}
+STATE_INCOMPATIBLE=no
 INSTALL_HOME={shlex.quote(str(home))}
 RUN_USER=$(id -un)
 REPO_ROOT={shlex.quote(str(INSTALL.parents[1]))}
@@ -54,6 +57,7 @@ SERVICE_ACTIVE={"yes" if service_active else "no"}
 log_error() {{ echo "[ERROR] $*" >&2; }}
 log_ok() {{ echo "[OK] $*"; }}
 log_info() {{ echo "[INFO] $*"; }}
+timeout() {{ shift; "$@"; }}
 run_cmd() {{
     if [[ "$DRY_RUN" == "yes" ]]; then
         echo "[DRY-RUN] Would run: $*"
@@ -82,6 +86,7 @@ mkdir() {{
 }}
 {_private_state_helper()}
 ensure_private_state
+printf 'STATE_INCOMPATIBLE=%s\\n' "$STATE_INCOMPATIBLE"
 """
     return subprocess.run(["bash", "-c", command], capture_output=True, text=True, check=False)
 
@@ -106,6 +111,7 @@ def test_install_ensures_private_state_and_repairs_modes(tmp_path):
     assert result.returncode == 0
     assert state.stat().st_mode & 0o777 == 0o700
     assert (state / "model.json").is_file()
+    assert "STATE_INCOMPATIBLE=no" in result.stdout
 
 
 def test_install_removes_fixed_assumptions_from_current_model(tmp_path):
@@ -126,6 +132,7 @@ def test_install_removes_fixed_assumptions_from_current_model(tmp_path):
     assert '"peukert_exponent"' not in model.read_text()
     assert '"lut"' not in model.read_text()
     assert "Removed fixed battery assumptions" in result.stdout
+    assert "STATE_INCOMPATIBLE=yes" in result.stdout
 
 
 def test_install_stops_active_service_before_mutating_private_state(tmp_path):
@@ -170,6 +177,7 @@ def test_install_migrates_legacy_state_without_copy_or_backup(tmp_path):
     assert (state / "history.jsonl").read_text() == '{"kind":"old"}\n'
     assert (state / "monitor.lock").is_file()
     assert not legacy.exists()
+    assert "STATE_INCOMPATIBLE=yes" in result.stdout
 
 
 def test_install_refuses_ambiguous_state_migration(tmp_path):
@@ -320,6 +328,7 @@ ACTIVE_MONITOR=yes
 ACTIVE_DRIVER=yes
 ENABLED_STATE=enabled
 log_error() {{ echo "$*" >&2; }}
+timeout() {{ shift; "$@"; }}
 systemctl() {{
     case "$1" in
         is-active)
@@ -372,6 +381,20 @@ grep -Fx 'restart nut-monitor' "$EVENT_LOG"
     result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, check=False)
 
     assert result.returncode == 0, result.stderr
+
+
+def test_rollback_does_not_start_old_monitor_after_state_migration(tmp_path):
+    command = (
+        _runtime_state_test_command(tmp_path)
+        + """
+STATE_INCOMPATIBLE=yes
+if restore_active_state; then exit 1; fi
+test ! -e "$EVENT_LOG"
+"""
+    )
+    result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    assert "services will not restart automatically" in result.stderr
 
 
 def test_install_rollback_leaves_previously_inactive_units_inactive(tmp_path):
@@ -472,3 +495,129 @@ def test_install_defers_enable_until_runtime_verification():
     enablement = source.rindex("run_cmd systemctl enable ups-battery-monitor")
 
     assert enablement > verification
+
+
+def test_failed_restore_copy_does_not_replace_target(tmp_path):
+    target = tmp_path / "target"
+    target.write_text("current\n")
+    (tmp_path / "backup").write_text("original\n")
+    command = f"""
+TRANSACTION_ROOT={shlex.quote(str(tmp_path))}
+log_error() {{ echo "$*" >&2; }}
+cp() {{ return 1; }}
+{_transaction_helpers()}
+restore_transaction_file {shlex.quote(str(target))} backup
+"""
+    result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, check=False)
+    assert result.returncode != 0
+    assert target.read_text() == "current\n"
+    assert (tmp_path / "backup").read_text() == "original\n"
+
+
+def test_config_switch_ignores_comments_and_unrelated_sections(tmp_path):
+    source = INSTALL.read_text()
+    start = source.index('if awk -v port="${RUNTIME_DIR}/ups-virtual.dev"')
+    end = source.index("# === SERVICE ENABLEMENT AND STARTUP ===", start)
+    nut = tmp_path / "ups.conf"
+    upsmon = tmp_path / "upsmon.conf"
+    nut.write_text("# [cyberpower-virtual]\n[other]\nport = /run/test/ups-virtual.dev\n")
+    upsmon.write_text(
+        "# MONITOR cyberpower-virtual@localhost 1 x y primary\nMONITOR cyberpower@localhost 1 x y primary\n"
+    )
+    command = f"""
+set -euo pipefail
+DRY_RUN=no
+RUNTIME_DIR=/run/test
+NUT_CONFIG={shlex.quote(str(nut))}
+UPSMON_CONF={shlex.quote(str(upsmon))}
+TRANSACTION_ROOT={shlex.quote(str(tmp_path))}
+DUMMY_UPS_CONFIG={shlex.quote(str(INSTALL.parents[1] / "config/dummy-ups.conf"))}
+log_info() {{ :; }}
+log_ok() {{ :; }}
+log_error() {{ echo "$*" >&2; }}
+run_cmd() {{ :; }}
+bounded_restart() {{ :; }}
+systemctl() {{ return 1; }}
+sleep() {{ :; }}
+{source[start:end]}
+"""
+    result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    assert "[cyberpower-virtual]" in nut.read_text().splitlines()
+    assert "MONITOR cyberpower-virtual@localhost 1 x y primary" in upsmon.read_text().splitlines()
+
+
+def test_timed_out_start_requests_stop_before_rollback(tmp_path):
+    events = tmp_path / "events"
+    command = f"""
+log_error() {{ :; }}
+timeout() {{
+    shift
+    if [[ "$2" == restart ]]; then return 124; fi
+    "$@"
+}}
+systemctl() {{ printf '%s\\n' "$*" >> {shlex.quote(str(events))}; }}
+{_transaction_helpers()}
+if bounded_restart ups-battery-monitor; then exit 1; fi
+"""
+    result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    assert events.read_text().splitlines() == ["stop --no-block ups-battery-monitor"]
+
+
+def test_failed_rollback_keeps_backup(tmp_path):
+    transaction = tmp_path / "ups-battery-monitor-install.test"
+    transaction.mkdir()
+    backup = transaction / "service"
+    backup.write_text("original\n")
+    command = f"""
+TRANSACTION_ROOT={shlex.quote(str(transaction))}
+TRANSACTION_ACTIVE=yes
+log_error() {{ echo "$*" >&2; }}
+{_transaction_helpers()}
+rollback_transaction() {{ return 1; }}
+trap finish_transaction EXIT
+exit 1
+"""
+    result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, check=False)
+    assert result.returncode == 1
+    assert backup.read_text() == "original\n"
+    assert str(transaction) in result.stderr
+
+
+def test_motd_owner_install_rejects_symlink(tmp_path):
+    source = INSTALL.read_text()
+    start = source.index("\n        set -euo pipefail\n", source.index("<<'MOTD'"))
+    end = source.index("\nMOTD\n", start)
+    script = source[start:end]
+    motd_dir = tmp_path / "scripts" / "motd"
+    motd_dir.mkdir(parents=True)
+    template = tmp_path / "template"
+    template.write_text("address=@UPS_NUT_ADDRESS@\n")
+    args = ["bash", "-s", "--", str(tmp_path), str(template), "virtual@localhost"]
+    result = subprocess.run(args, input=script, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    destination = motd_dir / "51-ups-health.sh"
+    assert destination.read_text() == "address=virtual@localhost\n"
+    destination.unlink()
+    destination.symlink_to(template)
+    result = subprocess.run(args, input=script, capture_output=True, text=True, check=False)
+    assert result.returncode != 0
+    assert template.read_text() == "address=@UPS_NUT_ADDRESS@\n"
+
+
+def test_second_installer_cannot_take_active_lock(tmp_path):
+    source = INSTALL.read_text()
+    start = source.index("exec 9>/run/ups-battery-monitor-install.lock")
+    end = source.index('\nTRANSACTION_ROOT="$(mktemp', start)
+    lock = tmp_path / "installer.lock"
+    fragment = source[start:end].replace("/run/ups-battery-monitor-install.lock", str(lock))
+    command = f"""
+log_error() {{ echo "$*" >&2; }}
+exec 8>{shlex.quote(str(lock))}
+flock --nonblock 8
+{fragment}
+"""
+    result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, check=False)
+    assert result.returncode != 0
+    assert "Another installer is running" in result.stderr

@@ -205,6 +205,72 @@ def test_silent_online_remains_disk_silent_without_event(tmp_path: Path) -> None
     assert not (tmp_path / "telemetry.jsonl").exists()
 
 
+def test_pre_event_batch_uses_one_sync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+    import time
+
+    writer = TelemetryJsonlWriter(tmp_path, silent_window_sec=120)
+    for offset in range(121):
+        writer.write(_observation("OL", 100.0, offset_sec=offset), BlackoutKind.ONLINE)
+    calls = []
+    real_fsync = os.fsync
+
+    def slow_fsync(fd: int) -> None:
+        calls.append(fd)
+        time.sleep(0.005)
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", slow_fsync)
+    started = time.monotonic()
+    writer.write(_observation("OB", 90.0, offset_sec=121), BlackoutKind.BLACKOUT_REAL)
+    elapsed = time.monotonic() - started
+    assert len(calls) == 1
+    assert elapsed >= 0.005
+    assert len(_lines(tmp_path)) == 122
+
+
+def test_summary_failure_retries_without_duplicate_raw_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    writer = TelemetryJsonlWriter(tmp_path)
+    writer.write(_observation("OB", 90.0), BlackoutKind.BLACKOUT_REAL)
+    real_episode = writer._history.episode
+    monkeypatch.setattr(
+        writer._history, "episode", lambda *a, **k: (_ for _ in ()).throw(OSError())
+    )
+    writer.write(_observation("OL", 100.0, offset_sec=1), BlackoutKind.ONLINE)
+    assert writer.take_completed_episode() is None
+    monkeypatch.setattr(writer._history, "episode", real_episode)
+    writer.write(_observation("OL", 100.0, offset_sec=2), BlackoutKind.ONLINE)
+    assert writer.take_completed_episode() is not None
+    assert len(_lines(tmp_path)) == 2
+
+
+def test_torn_tail_is_preserved_and_not_joined_to_new_sample(tmp_path: Path) -> None:
+    path = tmp_path / "telemetry.jsonl"
+    path.write_bytes(b'{"at":')
+    writer = TelemetryJsonlWriter(tmp_path)
+    writer.write(_observation("OB", 90.0), BlackoutKind.BLACKOUT_REAL)
+    assert len(_lines(tmp_path)) == 1
+    assert next(tmp_path.glob("telemetry-torn-*.bin")).read_bytes() == b'{"at":'
+
+
+def test_batch_sync_failure_rolls_back_for_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    writer = TelemetryJsonlWriter(tmp_path, silent_window_sec=120)
+    writer.write(_observation("OL", 100.0), BlackoutKind.ONLINE)
+    real_fsync = os.fsync
+    monkeypatch.setattr(os, "fsync", lambda fd: (_ for _ in ()).throw(OSError("sync failed")))
+    with pytest.raises(OSError, match="sync failed"):
+        writer.write(_observation("OB", 90.0, offset_sec=1), BlackoutKind.BLACKOUT_REAL)
+    monkeypatch.setattr(os, "fsync", real_fsync)
+    writer.write(_observation("OB", 90.0, offset_sec=1), BlackoutKind.BLACKOUT_REAL)
+    assert len(_lines(tmp_path)) == 2
+
+
 def test_failed_pre_event_flush_preserves_unwritten_samples_for_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -214,22 +280,17 @@ def test_failed_pre_event_flush_preserves_unwritten_samples_for_retry(
             _observation("OL", 100.0, offset_sec=offset_sec), BlackoutKind.ONLINE
         )
 
-    real_append = telemetry_jsonl.append
-    calls = 0
+    real_append = telemetry_jsonl.append_many
 
-    def append_once_then_fail(path: Path, record: dict[str, object]) -> None:
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            raise OSError("full disk")
-        real_append(path, record)
+    def append_fail(path: Path, records: object) -> None:
+        raise OSError("full disk")
 
-    monkeypatch.setattr(telemetry_jsonl, "append", append_once_then_fail)
+    monkeypatch.setattr(telemetry_jsonl, "append_many", append_fail)
     event = _observation("OB DISCHRG", 90.0, offset_sec=2)
     with pytest.raises(OSError, match="full disk"):
         writer.write(event, BlackoutKind.BLACKOUT_REAL)
 
-    monkeypatch.setattr(telemetry_jsonl, "append", real_append)
+    monkeypatch.setattr(telemetry_jsonl, "append_many", real_append)
     assert writer.write(event, BlackoutKind.BLACKOUT_REAL)
     assert [row["at"] for row in _lines(tmp_path)] == [
         "2026-08-22T00:00:00Z",
@@ -293,6 +354,13 @@ def test_restart_resumes_explicit_incomplete_recharge(tmp_path: Path) -> None:
     assert [row["battery_pct"] for row in _lines(tmp_path)] == [90.0, 30.0, 31.0]
 
 
+def test_restart_recharge_start_does_not_cross_observation_gap(tmp_path: Path) -> None:
+    rows = [_observation("OL CHRG", 30, offset_sec=1), _observation("OL CHRG", 31, offset_sec=5)]
+    minimal_event_file.append_many(tmp_path / "telemetry.jsonl", map(telemetry_jsonl._sample, rows))
+    start = TelemetryJsonlWriter(tmp_path).recharge_start()
+    assert start is not None and start.battery_pct == 31
+
+
 def test_startup_does_not_replay_historical_fragments_before_newer_history(
     tmp_path: Path,
 ) -> None:
@@ -316,6 +384,38 @@ def test_startup_does_not_replay_historical_fragments_before_newer_history(
     TelemetryJsonlWriter(tmp_path)
 
     assert history_path.read_text() == before
+
+
+def test_startup_recovers_missing_known_outages_but_skips_unknown_origin(tmp_path: Path) -> None:
+    writer = TelemetryJsonlWriter(tmp_path)
+    writer.write(_observation("OB", 90, offset_sec=0), BlackoutKind.BLACKOUT_REAL)
+    writer.write(_observation("OB", 89, offset_sec=1), BlackoutKind.BLACKOUT_REAL)
+    writer.write(_observation("OL", 100, offset_sec=2), BlackoutKind.ONLINE)
+    observations = [
+        _observation("OB", 90, offset_sec=3),
+        _observation("OB", 89, offset_sec=4),
+        _observation("OL", 100, offset_sec=5),
+        _observation("CAL", 90, offset_sec=6),
+        _observation("CAL", 89, offset_sec=7),
+        _observation("OL", 100, offset_sec=8),
+        _observation("OB", 90, offset_sec=9),
+        _observation("OB", 89, offset_sec=10),
+        _observation("OL", 100, offset_sec=11),
+    ]
+    minimal_event_file.append_many(
+        tmp_path / "telemetry.jsonl", map(telemetry_jsonl._sample, observations)
+    )
+    recovered = TelemetryJsonlWriter(tmp_path)
+    rows = [json.loads(line) for line in (tmp_path / "history.jsonl").read_text().splitlines()]
+    assert [row["at"] for row in rows] == [
+        "2026-08-22T00:00:00Z",
+        "2026-08-22T00:00:03Z",
+        "2026-08-22T00:00:09Z",
+    ]
+    assert recovered.take_completed_episode() is not None
+    assert recovered.take_completed_episode() is not None
+    assert recovered.take_completed_episode() is None
+    assert TelemetryJsonlWriter(tmp_path).take_completed_episode() is None
 
 
 def test_ob_during_recharge_starts_a_distinct_episode(tmp_path: Path) -> None:

@@ -1,11 +1,67 @@
 import json
+import os
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+
 from src.adapters.battery_history import BatteryHistory, canonical_timestamp, summarize_episode
 from src.adapters.telemetry_jsonl import TelemetryJsonlWriter
 from src.domain.values import BlackoutKind, PhysicalObservation
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        '{"kind":"self_test_attempt"}\n',
+        '{"kind":"self_test_attempt","at":123}\n',
+        '{"kind":"self_test_attempt","at":"invalid"}\n',
+        '{"kind":"self_test_attempt","at":"2026-08-22T00:00:00Z"}',
+    ],
+)
+def test_invalid_attempt_history_is_rejected_by_both_readers(tmp_path: Path, content: str) -> None:
+    path = tmp_path / "history.jsonl"
+    path.write_text(content)
+    history = BatteryHistory(path)
+    with pytest.raises(ValueError):
+        history.self_test_attempts()
+    with pytest.raises(ValueError):
+        history.recent_self_test_attempt(datetime(2026, 8, 1, tzinfo=timezone.utc))
+
+
+@pytest.mark.parametrize("failure", ["short_write", "fsync"])
+def test_failed_history_append_restores_previous_tail(
+    tmp_path: Path, monkeypatch, failure: str
+) -> None:
+    path = tmp_path / "history.jsonl"
+    original = '{"kind":"old"}\n'
+    path.write_text(original)
+    history = BatteryHistory(path)
+    if failure == "short_write":
+        write = os.write
+        monkeypatch.setattr(os, "write", lambda fd, data: write(fd, data[:3]))
+    else:
+        fsync = os.fsync
+        calls = iter((True, False))
+
+        def fail_once(fd: int) -> None:
+            if next(calls):
+                raise OSError("sync failed")
+            fsync(fd)
+
+        monkeypatch.setattr(os, "fsync", fail_once)
+    with pytest.raises(OSError):
+        history._append({"kind": "new"})
+    assert path.read_text() == original
+
+
+def test_history_append_refuses_incomplete_tail(tmp_path: Path) -> None:
+    path = tmp_path / "history.jsonl"
+    path.write_text('{"kind":')
+    with pytest.raises(ValueError, match="incomplete"):
+        BatteryHistory(path)._append({"kind": "new"})
+    assert path.read_text() == '{"kind":'
 
 
 def _observation(status: str, battery_pct: float | None, offset: int) -> PhysicalObservation:
@@ -500,11 +556,50 @@ def test_ir_observations_after_last_ir_model_update_only(tmp_path: Path) -> None
         }
     )
     history.ir_observation(
-        event_at="2026-08-22T00:00:03Z",
+        event_at="2026-08-22T00:00:21Z",
         estimate=0.022,
         evidence_at="2026-08-22T00:00:31Z",
         uncertainty=0.001,
         reason="stable load step",
     )
 
-    assert [row["event_at"] for row in history.ir_observations()] == ["2026-08-22T00:00:03Z"]
+    assert [row["event_at"] for row in history.ir_observations()] == ["2026-08-22T00:00:21Z"]
+
+
+def test_receipt_cuts_off_every_observation_used_even_if_event_order_differs(
+    tmp_path: Path,
+) -> None:
+    history = BatteryHistory(tmp_path / "history.jsonl")
+    for second in (0, 1, 2, 30):
+        history.ir_observation(
+            event_at=f"2026-08-22T00:00:{second:02}Z",
+            estimate=0.01,
+            evidence_at=f"2026-08-22T00:00:{second:02}Z",
+            uncertainty=0.001,
+            reason="IR",
+        )
+    history.upsert_model_update(
+        {
+            "event_at": "2026-08-22T00:00:00Z",
+            "evidence_at": "2026-08-22T00:00:02Z",
+            "changes": {"physics.ir_compensation.k_volts_per_percent": {"from": 0.02, "to": 0.018}},
+            "reason": "cohort",
+        }
+    )
+    assert [row["event_at"] for row in history.ir_observations()] == ["2026-08-22T00:00:30Z"]
+
+
+def test_ir_model_update_without_evidence_is_invalid_history(tmp_path: Path) -> None:
+    path = tmp_path / "history.jsonl"
+    path.write_text(
+        json.dumps(
+            {
+                "kind": "model_update",
+                "event_at": "2026-08-22T00:00:00Z",
+                "changes": {"physics.ir_compensation.k_volts_per_percent": {}},
+            }
+        )
+        + "\n"
+    )
+    with pytest.raises(ValueError, match="evidence timestamp"):
+        BatteryHistory(path).ir_observations()

@@ -11,11 +11,16 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
 import pytest
+
+from src.application.safety import SafetyInputs, calculate_safety, make_safety_publication
+from src.domain.values import BlackoutKind
+from src.virtual_ups_exporter import PollPublicationContext, VirtualUpsExporter
+from tests.test_safety_freshness import _observation, _snapshot
 
 WAIT_SECONDS = 8.0
 COMMAND_TIMEOUT_SECONDS = 1.0
@@ -390,3 +395,93 @@ def test_explicit_ob_lb_reaches_upsmon_and_only_temp_shutdown_marker(
     assert nut_sandbox.powerdown_flag.exists()
     assert nut_sandbox.powerdown_flag.read_text(encoding="utf-8") == "upsmon-shutdown-file"
     assert (nut_sandbox.pid / "upsmon.pid").is_file()
+
+
+@pytest.mark.parametrize("component", ["driver", "server"])
+def test_driver_loss_and_return_preserves_monitor_safety(
+    nut_sandbox: NutSandbox, component: str
+) -> None:
+    nut_sandbox.write_data("OL")
+    nut_sandbox.write_config()
+    nut_sandbox.start_driver()
+    nut_sandbox.start_server()
+    nut_sandbox.wait_for(lambda: nut_sandbox.status() == "OL", "initial status")
+    nut_sandbox.start_monitor()
+    nut_sandbox.wait_for(lambda: (nut_sandbox.pid / "upsmon.pid").exists(), "monitor startup")
+    time.sleep(2)
+
+    nut_sandbox._stop_process(nut_sandbox.named_processes[component])
+    nut_sandbox.wait_for(lambda: nut_sandbox.status() is None, f"{component} loss")
+    if component == "driver":
+        nut_sandbox.start_driver()
+    else:
+        nut_sandbox.start_server()
+    nut_sandbox.wait_for(lambda: nut_sandbox.status() == "OL", f"{component} return")
+    assert not nut_sandbox.shutdown_marker.exists()
+    assert nut_sandbox.named_processes["monitor"].poll() is None
+
+
+@pytest.mark.parametrize("initial_status,shutdown_expected", [("OL", False), ("OB", True)])
+def test_sustained_driver_loss_depends_on_last_known_power_state(
+    nut_sandbox: NutSandbox, initial_status: str, shutdown_expected: bool
+) -> None:
+    nut_sandbox.write_data(initial_status)
+    nut_sandbox.write_config()
+    nut_sandbox.start_driver()
+    nut_sandbox.start_server()
+    nut_sandbox.wait_for(lambda: nut_sandbox.status() == initial_status, "initial status")
+    nut_sandbox.start_monitor()
+    nut_sandbox.wait_for(lambda: (nut_sandbox.pid / "upsmon.pid").exists(), "monitor startup")
+    time.sleep(2)
+
+    nut_sandbox.stop_driver()
+    nut_sandbox.wait_for(lambda: nut_sandbox.status() is None, "driver loss")
+    if shutdown_expected:
+        nut_sandbox.wait_for(nut_sandbox.shutdown_marker.exists, "safe shutdown marker")
+    else:
+        time.sleep(5)
+        assert not nut_sandbox.shutdown_marker.exists()
+
+
+def test_exporter_loss_recovery_and_expiry_reach_upsmon(nut_sandbox: NutSandbox) -> None:
+    now = [0.0]
+    exporter = VirtualUpsExporter(
+        virtual_ups_path=nut_sandbox.data_file,
+        max_publication_age_s=30,
+        monotonic_clock=lambda: now[0],
+    )
+    observation = _observation()
+    snapshot = _snapshot()
+    calculation = replace(
+        calculate_safety(
+            inputs=SafetyInputs(13.3, 20.0, BlackoutKind.ONLINE, 5), snapshot=snapshot
+        ),
+        runtime_minutes=44.0,
+    )
+
+    def publish_online() -> None:
+        exporter.stage(PollPublicationContext(observation, snapshot, calculation, 1.0))
+        exporter.publish(make_safety_publication(observation, calculation))
+
+    publish_online()
+    nut_sandbox.write_config()
+    nut_sandbox.start_driver()
+    nut_sandbox.start_server()
+    nut_sandbox.wait_for(lambda: nut_sandbox.status() == "OL", "published OL")
+    nut_sandbox.start_monitor()
+    nut_sandbox.wait_for(lambda: (nut_sandbox.pid / "upsmon.pid").exists(), "monitor startup")
+
+    now[0] = 36
+    exporter.handle_poll_failure(ConnectionError("physical input unavailable"))
+    assert nut_sandbox.status() == "OL"
+    assert not nut_sandbox.shutdown_marker.exists()
+    publish_online()
+    now[0] = 215
+    exporter.handle_poll_failure(ConnectionError("physical input unavailable again"))
+    assert nut_sandbox.status() == "OL"
+    assert not nut_sandbox.shutdown_marker.exists()
+
+    now[0] = 216
+    exporter.handle_poll_failure(ConnectionError("physical input unavailable too long"))
+    nut_sandbox.wait_for(lambda: "LB" in (nut_sandbox.status() or ""), "exported low battery")
+    nut_sandbox.wait_for(nut_sandbox.shutdown_marker.exists, "safe shutdown marker")

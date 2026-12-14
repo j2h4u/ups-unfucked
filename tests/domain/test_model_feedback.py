@@ -108,6 +108,7 @@ def test_three_consistent_observations_use_median_and_bound_decrement() -> None:
 
     assert isinstance(proposal, ModelFeedbackProposal)
     assert proposal.to_value == pytest.approx(0.018)
+    assert proposal.evidence_at == "2026-08-24T00:00:00Z"
     assert not hasattr(proposal, "field")
 
 
@@ -139,6 +140,14 @@ def test_plateau_extraction_is_equivalent_at_one_and_eleven_seconds() -> None:
     assert one_second is not None
     assert eleven_seconds is not None
     assert one_second.estimate == pytest.approx(eleven_seconds.estimate)
+
+
+def test_gap_anywhere_in_event_rejects_merged_episodes() -> None:
+    rows = _rows()
+    for row in rows[32:]:
+        moment = datetime.fromisoformat(str(row["at"]).replace("Z", "+00:00"))
+        row["at"] = (moment + timedelta(seconds=20)).isoformat()
+    assert extract_ir_observation(rows) is None
 
 
 def test_quantized_noise_does_not_become_an_observation() -> None:

@@ -21,9 +21,8 @@ This script:
 2. Installs systemd service unit
 3. Configures NUT dummy-ups (idempotent)
 4. Switches upsmon to virtual UPS (idempotent)
-5. Installs the live NUT health MOTD script (UPS address templated)
-6. Enables and starts the service
-7. Verifies virtual UPS is readable by NUT
+5. Enables and starts the service
+6. Verifies virtual UPS is readable by NUT
 
 Must run as root (with sudo).
 EOF
@@ -60,6 +59,16 @@ run_cmd() {
     else
         "$@"
     fi
+}
+
+bounded_restart() {
+    local unit="$1"
+    if timeout 30s systemctl restart "$unit"; then
+        return 0
+    fi
+    # Replace a still-pending start job before rollback restores the old unit.
+    timeout 5s systemctl stop --no-block "$unit" || log_error "Could not cancel pending start of $unit"
+    return 1
 }
 
 # === PREREQUISITE VALIDATION ===
@@ -155,6 +164,7 @@ NUT_MONITOR_ACTIVE_BEFORE="no"
 MONITOR_ACTIVE_BEFORE="no"
 NUT_DRIVER_ACTIVE_BEFORE="no"
 MONITOR_ENABLED_BEFORE="unchanged"
+STATE_INCOMPATIBLE="no"
 
 if [[ -z "$INSTALL_HOME" || "$INSTALL_HOME" == "/" ]]; then
     log_error "Could not resolve a safe home directory for $RUN_USER"
@@ -356,9 +366,15 @@ restore_transaction_file() {
 
     if [[ -f "$backup" ]]; then
         local restored
-        restored="$(mktemp "$(dirname "$target")/.$(basename "$target").rollback.XXXXXX")"
-        cp -a -- "$backup" "$restored"
-        mv -- "$restored" "$target"
+        restored="$(mktemp "$(dirname "$target")/.$(basename "$target").rollback.XXXXXX")" || return 1
+        if ! cp -a -- "$backup" "$restored"; then
+            rm -- "$restored" || log_error "Could not remove failed restore file: $restored"
+            return 1
+        fi
+        if ! mv -- "$restored" "$target"; then
+            rm -- "$restored" || log_error "Could not remove failed restore file: $restored"
+            return 1
+        fi
     elif [[ -f "$absent" ]]; then
         if [[ -e "$target" || -L "$target" ]]; then
             rm -f -- "$target"
@@ -398,8 +414,13 @@ restore_active_state() {
     local server_ready="yes"
     local monitor_ready="yes"
 
+    if [[ "${STATE_INCOMPATIBLE:-no}" == "yes" ]]; then
+        log_error "Private state was migrated or converted; services will not restart automatically"
+        log_error "Preserve both state locations and transaction backup; inspect compatibility before restoring service"
+        return 1
+    fi
     if [[ "$NUT_SERVER_ACTIVE_BEFORE" == "yes" ]]; then
-        if ! systemctl restart nut-server >/dev/null 2>&1; then
+        if ! bounded_restart nut-server >/dev/null 2>&1; then
             log_error "Rollback could not restart previously active nut-server"
             restore_status=1
             server_ready="no"
@@ -407,7 +428,7 @@ restore_active_state() {
     fi
     if [[ "$MONITOR_ACTIVE_BEFORE" == "yes" ]]; then
         if [[ "$server_ready" == "yes" ]]; then
-            if ! systemctl restart ups-battery-monitor >/dev/null 2>&1; then
+            if ! bounded_restart ups-battery-monitor >/dev/null 2>&1; then
                 log_error "Rollback could not restart previously active ups-battery-monitor"
                 restore_status=1
                 monitor_ready="no"
@@ -420,7 +441,7 @@ restore_active_state() {
     fi
     if [[ "$NUT_DRIVER_ACTIVE_BEFORE" == "yes" ]]; then
         if [[ "$monitor_ready" == "yes" ]]; then
-            if ! systemctl restart "nut-driver@${UPS_VIRTUAL_NAME}" >/dev/null 2>&1; then
+            if ! bounded_restart "nut-driver@${UPS_VIRTUAL_NAME}" >/dev/null 2>&1; then
                 log_error "Rollback could not restart previously active virtual NUT driver"
                 restore_status=1
             fi
@@ -431,7 +452,7 @@ restore_active_state() {
     fi
     if [[ "$NUT_MONITOR_ACTIVE_BEFORE" == "yes" ]]; then
         if [[ "$server_ready" == "yes" ]]; then
-            if ! systemctl restart nut-monitor >/dev/null 2>&1; then
+            if ! bounded_restart nut-monitor >/dev/null 2>&1; then
                 log_error "Rollback could not restart previously active nut-monitor"
                 restore_status=1
             fi
@@ -446,10 +467,11 @@ restore_active_state() {
 # shellcheck disable=SC2317 # Called from the EXIT trap through finish_transaction.
 rollback_transaction() {
     local rollback_status=0
-    log_error "Installation failed; restoring exact pre-install unit and NUT files"
+    log_error "Installation failed; restoring pre-install unit and NUT files"
+    log_error "Private battery state changes are retained; inspect the state directory before retrying"
     set +e
     if [[ "$DRY_RUN" != "yes" ]]; then
-        systemctl stop "nut-driver@${UPS_VIRTUAL_NAME}" ups-battery-monitor nut-monitor nut-server \
+        timeout 30s systemctl stop "nut-driver@${UPS_VIRTUAL_NAME}" ups-battery-monitor nut-monitor nut-server \
             >/dev/null 2>&1 || rollback_status=1
     fi
     restore_transaction_file "$SERVICE_DST" service || rollback_status=1
@@ -494,7 +516,10 @@ cleanup_transaction() {
 finish_transaction() {
     local status=$?
     if [[ "$status" -ne 0 && "$TRANSACTION_ACTIVE" == "yes" ]]; then
-        rollback_transaction || true
+        if ! rollback_transaction; then
+            log_error "Preserving transaction backup for manual recovery: $TRANSACTION_ROOT"
+            exit "$status"
+        fi
     fi
     cleanup_transaction
     exit "$status"
@@ -585,7 +610,7 @@ ensure_private_state() {
     # Stop an existing writer before changing any shared private state. The
     # final service restart below starts it again after installation completes.
     if systemctl is-active --quiet ups-battery-monitor 2>/dev/null; then
-        run_cmd systemctl stop ups-battery-monitor
+        run_cmd timeout 30s systemctl stop ups-battery-monitor
         if [[ "$DRY_RUN" == "yes" ]]; then
             log_info "[DRY-RUN] Existing monitor service would be stopped before private state changes"
         else
@@ -610,6 +635,9 @@ ensure_private_state() {
     chmod 700 -- "$state_dir"
     chown --no-dereference "$RUN_USER:$RUN_USER" "$state_dir"
 
+    if [[ -e "$legacy_model" || -e "$legacy_telemetry" || -e "$legacy_history" || -e "$legacy_lock" ]]; then
+        STATE_INCOMPATIBLE="yes"
+    fi
     if [[ -e "$legacy_model" ]]; then
         mv -- "$legacy_model" "$model"
     fi
@@ -642,6 +670,21 @@ ModelOwner(
 )
 ' "$model"
     else
+        if PYTHONPATH="$REPO_ROOT" python3 -c '
+import json
+import sys
+from pathlib import Path
+
+state = json.loads(Path(sys.argv[1]).read_text())
+physics = state.get("physics") if isinstance(state, dict) else None
+changed = isinstance(state, dict) and (
+    state.get("soh") is not None or state.get("lut") is not None
+    or isinstance(physics, dict) and "peukert_exponent" in physics
+)
+raise SystemExit(not changed)
+' "$model"; then
+            STATE_INCOMPATIBLE="yes"
+        fi
         model_normalized="$(PYTHONPATH="$REPO_ROOT" python3 -c '
 import json
 import sys
@@ -681,6 +724,18 @@ else:
     done
     log_ok "Private battery state ready: $state_dir"
 }
+
+if [[ "$DRY_RUN" == "yes" ]]; then
+    ensure_private_state
+    log_info "[DRY-RUN] Would stage and install service units, NUT configuration, and start services"
+    exit 0
+fi
+
+exec 9>/run/ups-battery-monitor-install.lock
+if ! flock --nonblock 9; then
+    log_error "Another installer is running"
+    exit 1
+fi
 
 TRANSACTION_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/ups-battery-monitor-install.XXXXXX")"
 chmod 700 -- "$TRANSACTION_ROOT"
@@ -735,8 +790,18 @@ log_ok "Virtual NUT driver enabled via $MONITOR_WANTS_DIR"
 
 log_info "Configuring NUT dummy-ups..."
 
-EXPECTED_PORT="port = ${RUNTIME_DIR}/ups-virtual.dev"
-if grep -qF "$EXPECTED_PORT" "$NUT_CONFIG" 2>/dev/null && ! grep -q "dummy-once" "$NUT_CONFIG" 2>/dev/null; then
+if awk -v port="${RUNTIME_DIR}/ups-virtual.dev" '
+    /^[[:space:]]*#/ { next }
+    /^[[:space:]]*\[/ { section = ($0 ~ /^[[:space:]]*\[cyberpower-virtual\][[:space:]]*(#.*)?$/); count += section; next }
+    section {
+        sub(/#.*/, ""); split($0, pair, "=");
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", pair[1]);
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", pair[2]);
+        if (pair[1] == "driver") { drivers++; driver = pair[2] }
+        if (pair[1] == "port") { ports++; configured_port = pair[2] }
+    }
+    END { exit !(count == 1 && drivers == 1 && ports == 1 && driver == "dummy-ups" && configured_port == port) }
+' "$NUT_CONFIG" 2>/dev/null; then
     log_ok "Dummy-ups already configured correctly in $NUT_CONFIG (skipped)"
 else
     if [[ "$DRY_RUN" == "yes" ]]; then
@@ -749,18 +814,11 @@ else
             : > "$NUT_CONFIG_CANDIDATE"
             chmod 600 -- "$NUT_CONFIG_CANDIDATE"
         fi
-        # Remove any stale [cyberpower-virtual] block before appending fresh config.
-        if grep -q "cyberpower-virtual" "$NUT_CONFIG_CANDIDATE" 2>/dev/null; then
-            log_info "Removing stale [cyberpower-virtual] block from $NUT_CONFIG..."
-            python3 -c '
-import re, sys
-path = sys.argv[1]
-content = open(path).read()
-content = re.sub(r"\n*# [^\n]*[Vv]irtual UPS[^\n]*\n", "\n", content)
-content = re.sub(r"\n\[cyberpower-virtual\].*?(?=\n\[|\Z)", "", content, flags=re.DOTALL)
-open(path, "w").write(content.rstrip("\n") + "\n")
-' "$NUT_CONFIG_CANDIDATE"
-        fi
+        awk '
+            /^[[:space:]]*\[/ { skip = ($0 ~ /^[[:space:]]*\[cyberpower-virtual\][[:space:]]*(#.*)?$/) }
+            !skip { print }
+        ' "$NUT_CONFIG_CANDIDATE" > "$TRANSACTION_ROOT/ups.conf.filtered"
+        cp -- "$TRANSACTION_ROOT/ups.conf.filtered" "$NUT_CONFIG_CANDIDATE"
         printf '\n' >> "$NUT_CONFIG_CANDIDATE"
         cat "$DUMMY_UPS_CONFIG" >> "$NUT_CONFIG_CANDIDATE"
         mv -- "$NUT_CONFIG_CANDIDATE" "$NUT_CONFIG"
@@ -772,11 +830,11 @@ fi
 
 log_info "Restarting NUT services..."
 
-run_cmd systemctl restart nut-server
+run_cmd bounded_restart nut-server
 log_ok "nut-server restarted"
 
 if systemctl is-active --quiet nut-monitor 2>/dev/null; then
-    run_cmd systemctl restart nut-monitor
+    run_cmd bounded_restart nut-monitor
     log_ok "nut-monitor restarted"
 fi
 
@@ -786,57 +844,37 @@ log_ok "Services settled"
 
 # === UPSMON SWITCHOVER TO VIRTUAL UPS ===
 
-if grep -q "cyberpower-virtual@localhost" "$UPSMON_CONF" 2>/dev/null; then
-    log_ok "upsmon already points to cyberpower-virtual (skipped)"
-elif grep -q "cyberpower@localhost" "$UPSMON_CONF" 2>/dev/null; then
+if awk '$1 == "MONITOR" && $2 == "cyberpower@localhost" { found = 1 } END { exit !found }' "$UPSMON_CONF" 2>/dev/null; then
     log_info "Switching upsmon from cyberpower to cyberpower-virtual..."
     if [[ "$DRY_RUN" == "yes" ]]; then
         echo "[DRY-RUN] Would sed 's/cyberpower@localhost/cyberpower-virtual@localhost/' in $UPSMON_CONF"
     else
         UPSMON_CANDIDATE="$TRANSACTION_ROOT/upsmon.conf.candidate"
         cp -a -- "$UPSMON_CONF" "$UPSMON_CANDIDATE"
-        sed -i 's/cyberpower@localhost/cyberpower-virtual@localhost/' \
-            "$UPSMON_CANDIDATE"
+        awk '$1 == "MONITOR" && $2 == "cyberpower@localhost" { sub(/cyberpower@localhost/, "cyberpower-virtual@localhost") } { print }' \
+            "$UPSMON_CANDIDATE" > "$TRANSACTION_ROOT/upsmon.conf.filtered"
+        cp -- "$TRANSACTION_ROOT/upsmon.conf.filtered" "$UPSMON_CANDIDATE"
         mv -- "$UPSMON_CANDIDATE" "$UPSMON_CONF"
         log_ok "upsmon.conf updated: cyberpower → cyberpower-virtual"
-        systemctl restart nut-monitor
+        bounded_restart nut-monitor
         log_ok "nut-monitor restarted with new config"
     fi
+elif awk '$1 == "MONITOR" && $2 == "cyberpower-virtual@localhost" { found = 1 } END { exit !found }' "$UPSMON_CONF" 2>/dev/null; then
+    log_ok "upsmon already points to cyberpower-virtual (skipped)"
 else
-    log_info "No cyberpower entry found in $UPSMON_CONF (manual config may be needed)"
-fi
-
-# === MOTD SCRIPT ===
-# The live health module reads NUT directly; only its UPS address is templated
-# into the installed copy, using the same mechanism as the systemd unit above.
-
-MOTD_DIR="$(getent passwd "${SUDO_USER:-root}" | cut -d: -f6)/scripts/motd"
-
-if [[ -d "$MOTD_DIR" ]]; then
-    motd_name=51-ups-health.sh
-    motd_src="$REPO_ROOT/scripts/motd/$motd_name"
-    motd_dst="$MOTD_DIR/$motd_name"
-    if [[ "$DRY_RUN" == "yes" ]]; then
-        echo "[DRY-RUN] Would install (templated) $motd_src -> $motd_dst"
-    else
-        sed -e "s|@UPS_NUT_ADDRESS@|${UPS_VIRTUAL_NAME}@localhost|g" \
-            "$motd_src" > "$motd_dst"
-        chmod +x "$motd_dst"
-        log_ok "MOTD script installed to $motd_dst"
-    fi
-else
-    log_info "MOTD directory $MOTD_DIR not found (skipping MOTD installation)"
+    log_error "No active cyberpower MONITOR entry found in $UPSMON_CONF"
+    exit 1
 fi
 
 # === SERVICE ENABLEMENT AND STARTUP ===
 
 log_info "Enabling and starting ups-battery-monitor service..."
 
-run_cmd systemctl restart ups-battery-monitor
+run_cmd bounded_restart ups-battery-monitor
 log_ok "Monitor service (re)started"
 
 # Restart the exact virtual driver after NUT has reloaded its configuration.
-run_cmd systemctl restart "nut-driver@${UPS_VIRTUAL_NAME}"
+run_cmd bounded_restart "nut-driver@${UPS_VIRTUAL_NAME}"
 log_ok "NUT dummy-ups driver (re)started"
 
 # === POST-INSTALL VERIFICATION ===
@@ -891,6 +929,30 @@ fi
 # rollback still restores the pre-install enabled state if this command fails.
 run_cmd systemctl enable ups-battery-monitor
 log_ok "Service enabled (will auto-start on boot)"
+TRANSACTION_ACTIVE="no"
+
+# Optional user-owned integration cannot be part of the root transaction.
+if [[ "$RUN_USER" != root && -d "$INSTALL_HOME/scripts/motd" ]]; then
+    if runuser -u "$RUN_USER" -- bash -s -- "$INSTALL_HOME" "$REPO_ROOT/scripts/motd/51-ups-health.sh" "${UPS_VIRTUAL_NAME}@localhost" <<'MOTD'
+        set -euo pipefail
+        home_dir="$1"; source_file="$2"; address="$3"
+        destination_dir="$home_dir/scripts/motd"
+        destination="$destination_dir/51-ups-health.sh"
+        [[ ! -L "$home_dir" && ! -L "$home_dir/scripts" && ! -L "$destination_dir" && ! -L "$destination" ]]
+        [[ $(stat -c %u "$destination_dir") == "$(id -u)" ]]
+        [[ ! -e "$destination" || ( -f "$destination" && $(stat -c %u "$destination") == "$(id -u)" ) ]]
+        staged=$(mktemp "$destination_dir/.51-ups-health.XXXXXX")
+        trap 'rm -f -- "$staged"' EXIT
+        sed -e "s|@UPS_NUT_ADDRESS@|$address|g" "$source_file" > "$staged"
+        chmod 755 "$staged"
+        mv -- "$staged" "$destination"
+MOTD
+    then
+        log_ok "MOTD script installed by $RUN_USER"
+    else
+        log_error "Optional MOTD installation failed; service installation remains complete"
+    fi
+fi
 
 # === SUCCESS ===
 
@@ -900,7 +962,6 @@ log_info ""
 log_info "Next steps:"
 log_info "  1. Verify UPS status: upsc ${UPS_VIRTUAL_NAME}@localhost | head"
 log_info "  2. View daemon logs: journalctl -u ups-battery-monitor -f"
-log_info "  3. Check live UPS MOTD: bash ~/scripts/motd/51-ups-health.sh"
 log_info ""
 log_info "Optional: Review health checks and troubleshooting in README.md"
 log_info ""

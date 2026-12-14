@@ -77,6 +77,7 @@ class PublicationFreshnessTracker:
         self._initial_monotonic = initial_monotonic
         self._initial_file_age_s = initial_file_age_s
         self._max_age_s = max_age_s
+        self._current_max_age_s = max_age_s
         self._cold_start_deadline = initial_monotonic + max_age_s
         self._last_success_monotonic: float | None = None
         self._has_prior_publication = initial_file_age_s is not None
@@ -99,12 +100,16 @@ class PublicationFreshnessTracker:
     def fail_safe_active(self) -> bool:
         return self._fail_safe_active
 
-    def record_success(self, now: float) -> None:
+    def record_success(self, now: float, *, max_age_s: float | None = None) -> None:
         self._last_success_monotonic = now
+        self._current_max_age_s = self._max_age_s if max_age_s is None else max_age_s
         self._initial_file_age_s = None
         self._has_prior_publication = True
         self._state = PublicationFreshnessState.FRESH
         self._fail_safe_active = False
+
+    def limit_to_baseline(self) -> None:
+        self._current_max_age_s = min(self._current_max_age_s, self._max_age_s)
 
     def mark_temporarily_unavailable(self) -> None:
         self._state = PublicationFreshnessState.TEMPORARILY_UNAVAILABLE
@@ -130,7 +135,7 @@ class PublicationFreshnessTracker:
                 return self._result(age, last_error or "no_physical_publication")
             self._state = PublicationFreshnessState.STALE_FAILED
             return self._result(age, "no_physical_publication_before_cold_start_deadline")
-        if age is not None and age <= self._max_age_s:
+        if age is not None and age < self._current_max_age_s:
             return self._result(age, last_error)
         self._state = PublicationFreshnessState.STALE_FAILED
         return self._result(age, last_error or "publication_age_exceeded")

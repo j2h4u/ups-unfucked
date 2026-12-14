@@ -8,7 +8,7 @@ import signal
 import subprocess
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Protocol
@@ -17,6 +17,7 @@ from src.adapters.model_owner import ModelOwner
 from src.adapters.nut_telemetry import NutTelemetry
 from src.adapters.telemetry_jsonl import TelemetryJsonlWriter
 from src.adapters.telemetry_jsonl import read as read_telemetry
+from src.application.errors import StoragePortError
 from src.application.model_port import ModelSnapshotPort
 from src.application.ports import CloseablePort, PhysicalTelemetryPort
 from src.application.publication_freshness import telemetry_loss_grace_s
@@ -26,6 +27,7 @@ from src.application.safety import (
     SafetyInputs,
     SafetyLatch,
     SafetyPublication,
+    VirtualLbSource,
     calculate_safety,
     conservative_safety_kind,
     make_safety_publication,
@@ -39,12 +41,14 @@ from src.domain.values import (
     PhysicalObservation,
 )
 from src.ema_filter import EMAFilter
+from src.feedback import ambiguous_attempt, closed_episodes, event_start
 from src.monitor_config import Config, ConfigError, configure_logging
 from src.nut_client import NUTClient
 from src.virtual_ups_exporter import (
     PollPublicationContext,
     SafetyPublicationError,
     VirtualUpsExporter,
+    _atomic_write_text,
 )
 
 try:
@@ -61,6 +65,7 @@ QUICK_SELF_TEST_ADDRESS = "cyberpower@localhost"
 QUICK_SELF_TEST_COMMAND = "test.battery.start.quick"
 NUT_COMMAND_CONFIG_PATH = Path("/etc/nut/upsmon.conf")
 QUICK_SELF_TEST_COOLDOWN = timedelta(days=14)
+RAW_LOW_CONFIRMATION_SECONDS = 2.0
 # The 12-second bound covers the 10-second NUT command timeout plus a 2-second
 # polling margin, while keeping an unobserved command from tainting a later
 # natural blackout.
@@ -100,6 +105,7 @@ class PollPublisher(Protocol):
         error: BaseException,
         *,
         now: float | None = None,
+        invalidate_reserve: bool = False,
     ) -> object: ...
 
     @property
@@ -154,6 +160,7 @@ class MonitorDaemon:
         *,
         ema_filter: EMAFilter | None = None,
         clocks: RuntimeClocks = RuntimeClocks(),
+        latch_path: Path | None = None,
     ) -> None:
         self.config = config
         self._telemetry = dependencies.telemetry
@@ -167,7 +174,10 @@ class MonitorDaemon:
         self._monotonic_clock = clocks.monotonic
         self._sleeper = clocks.sleep
         self._notifier = clocks.notify
-        self._latch = SafetyLatch()
+        self._latch_path = latch_path
+        self._latch = self._read_latch()
+        self._saved_latch = self._latch
+        self._raw_low_since: float | None = None
         self._running = False
         self._started = False
         self._closed = False
@@ -214,7 +224,7 @@ class MonitorDaemon:
         if filtered_voltage is None or filtered_load is None:
             raise RuntimeErrorBoundary("EMA did not produce a complete safety input")
 
-        safety_kind = self._safety_kind(physical_kind)
+        safety_kind = conservative_safety_kind(physical_kind)
         calculation = calculate_safety(
             inputs=SafetyInputs(
                 voltage_v=filtered_voltage,
@@ -225,42 +235,90 @@ class MonitorDaemon:
             ),
             snapshot=snapshot,
         )
+        raw = calculate_safety(
+            inputs=SafetyInputs(voltage, load, safety_kind, self.config.shutdown_minutes),
+            snapshot=snapshot,
+        )
+        if raw.next_latch.virtual_lb and not self._latch.virtual_lb:
+            now = self._monotonic_clock()
+            if self._raw_low_since is None:
+                self._raw_low_since = now
+            elif now - self._raw_low_since >= RAW_LOW_CONFIRMATION_SECONDS:
+                if not calculation.next_latch.virtual_lb:
+                    logger.warning("Sustained raw reserve crossed the safety threshold")
+                    calculation = raw
+        else:
+            self._raw_low_since = None
         publication = make_safety_publication(observation, calculation)
         context = PollPublicationContext(
             observation=observation,
             snapshot=snapshot,
             calculation=calculation,
             poll_latency_ms=max(0.0, (self._monotonic_clock() - started) * 1000.0),
+            shutdown_threshold_minutes=self.config.shutdown_minutes,
         )
         self._publisher.stage(context)
         self._publisher.publish(publication)
         self._publisher.clear_channel_error("poll")
 
         self._latch = calculation.next_latch
+        self._save_latch()
         completed = self._write_telemetry(observation, physical_kind)
         self._run_model_feedback(completed)
         self._maybe_run_quick_self_test(observation, physical_kind)
         return PollResult(observation, snapshot, calculation, publication)
+
+    def _read_latch(self) -> SafetyLatch:
+        if self._latch_path is None:
+            return SafetyLatch()
+        try:
+            source = VirtualLbSource(self._latch_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return SafetyLatch()
+        except (OSError, ValueError) as error:
+            logger.error("Cannot restore safety latch: %s", error)
+            return SafetyLatch()
+        return SafetyLatch(True, source)
+
+    def _save_latch(self) -> None:
+        if self._latch_path is None or self._latch == self._saved_latch:
+            return
+        try:
+            if self._latch.source is None:
+                self._latch_path.unlink(missing_ok=True)
+            else:
+                _atomic_write_text(
+                    self._latch_path, self._latch.source.value, mode=0o600, byte_limit=64
+                )
+        except OSError as error:
+            logger.error("Cannot persist safety latch: %s", error)
+        else:
+            self._saved_latch = self._latch
 
     def _maybe_run_quick_self_test(
         self, observation: PhysicalObservation, physical_kind: BlackoutKind
     ) -> None:
         """Try the quick test at most once per UTC day, without touching safety."""
         now = _utc(observation.wall_time_utc)
-        if not self._self_test_horizon_elapsed(observation):
+        if physical_kind != BlackoutKind.ONLINE:
+            self._first_valid_observation_monotonic_ns = None
             return
         check_date = now.date()
-        if self._last_self_test_check_date == check_date:
+        if (
+            not self._self_test_horizon_elapsed(observation)
+            or (self._started and not self._running)
+            or observation.battery_pct != 100.0
+            or self._last_self_test_check_date == check_date
+        ):
             return
         self._last_self_test_check_date = check_date
-        if physical_kind != BlackoutKind.ONLINE or observation.battery_pct != 100.0:
-            return
-        telemetry_path = self.config.model_dir / "telemetry.jsonl"
         try:
-            if _has_recent_quick_test_or_blackout(telemetry_path, now):
+            if not self._record_due_self_test(now):
                 return
         except (OSError, RuntimeError, ValueError):
-            logger.warning("Quick UPS self-test skipped: telemetry is invalid")
+            logger.warning("Quick UPS self-test skipped: history or telemetry is unavailable")
+            return
+        if self._started and not self._running:
             return
         try:
             _run_quick_self_test()
@@ -270,6 +328,22 @@ class MonitorDaemon:
             self._pending_self_test_until = (
                 self._monotonic_clock() + QUICK_SELF_TEST_ATTRIBUTION_WINDOW_S
             )
+
+    def _record_due_self_test(self, now: datetime) -> bool:
+        if (self.config.ups_name, self.config.nut_host, self.config.nut_port) != (
+            "cyberpower",
+            "localhost",
+            3493,
+        ):
+            return False
+        if (
+            _has_recent_quick_test_or_blackout(self.config.model_dir / "telemetry.jsonl", now)
+            or self._telemetry_writer.recent_self_test_attempt(now - QUICK_SELF_TEST_COOLDOWN)
+            or (self._started and not self._running)
+        ):
+            return False
+        self._telemetry_writer.record_self_test_attempt(now)
+        return True
 
     def _self_test_horizon_elapsed(self, observation: PhysicalObservation) -> bool:
         first = self._first_valid_observation_monotonic_ns
@@ -282,10 +356,17 @@ class MonitorDaemon:
         """Classify a poll and retain one causal kind for its battery episode."""
         flags = frozenset(observation.raw_status.split())
         if {"OB", "CAL"}.intersection(flags):
+            if "OB" in flags and (
+                observation.input_voltage_v is None or observation.input_voltage_v <= 0
+            ):
+                self._pending_self_test_until = None
+                self._episode_kind = BlackoutKind.BLACKOUT_REAL
             if self._episode_kind is None:
                 now = self._monotonic_clock()
-                if self._pending_self_test_until is not None and now <= (
-                    self._pending_self_test_until
+                if (
+                    "CAL" in flags
+                    and self._pending_self_test_until is not None
+                    and now <= self._pending_self_test_until
                 ):
                     self._episode_kind = BlackoutKind.BLACKOUT_TEST
                     self._pending_self_test_until = None
@@ -306,7 +387,7 @@ class MonitorDaemon:
     ) -> tuple[dict[str, object], ...] | None:
         try:
             self._telemetry_writer.write(observation, physical_kind)
-        except OSError as error:
+        except (OSError, StoragePortError) as error:
             logger.warning("Telemetry sample unavailable: %s", error)
             self._publisher.record_channel_error("storage", error)
             return None
@@ -317,24 +398,33 @@ class MonitorDaemon:
     def _run_model_feedback(self, completed: tuple[dict[str, object], ...] | None) -> None:
         """Replay durable episodes; a failed replay remains eligible next poll."""
         try:
-            self._recover_model_update()
             if not self._feedback_replayed:
+                self._recover_model_update()
                 path = self.config.model_dir / "telemetry.jsonl"
-                episodes = _closed_episodes(read_telemetry(path).records) if path.exists() else ()
+                episodes = closed_episodes(read_telemetry(path).records) if path.exists() else ()
                 self._apply_feedback(episodes)
                 self._feedback_replayed = True
             elif completed is not None:
                 self._apply_feedback((completed,))
         except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as error:
+            self._feedback_replayed = False
             logger.warning("Model feedback unavailable: %s", error)
 
     def _apply_feedback(self, episodes: tuple[tuple[dict[str, object], ...], ...]) -> None:
+        if not episodes:
+            return
         event_kinds = self._telemetry_writer.event_kinds()
+        attempts = self._telemetry_writer.self_test_attempts()
+        path = self.config.model_dir / "telemetry.jsonl"
+        records = read_telemetry(path).records if attempts and path.exists() else ()
         for episode in episodes:
-            raw_event_at = _event_start(episode)
+            raw_event_at = event_start(episode)
             if raw_event_at is None:
                 continue
             event_at = utc_second(raw_event_at)
+            if ambiguous_attempt(event_at, attempts, records, QUICK_SELF_TEST_ATTRIBUTION_WINDOW_S):
+                logger.info("IR feedback skipped: event may follow a self-test attempt")
+                continue
             kind = event_kinds.get(event_at)
             if kind in {"self_test", "model_update"}:
                 continue
@@ -376,10 +466,6 @@ class MonitorDaemon:
         receipt = last_feedback()
         if receipt is not None:
             self._telemetry_writer.upsert_model_update(receipt)
-
-    def _safety_kind(self, physical_kind: BlackoutKind) -> BlackoutKind:
-        safety_kind = conservative_safety_kind(physical_kind)
-        return safety_kind
 
     def run(self) -> None:
         """Poll once per monotonic second; secondary failures never create a second path."""
@@ -433,6 +519,8 @@ class MonitorDaemon:
         return True, True
 
     def _handle_poll_failure(self, error: BaseException) -> tuple[bool, bool]:
+        self._raw_low_since = None
+        self._first_valid_observation_monotonic_ns = None
         self._publisher.record_channel_error("poll", error)
         logger.warning(
             "Safety poll unavailable: %s",
@@ -440,7 +528,11 @@ class MonitorDaemon:
             extra={"event_type": "poll_unavailable"},
         )
         try:
-            self._publisher.handle_poll_failure(error, now=self._monotonic_clock())
+            self._publisher.handle_poll_failure(
+                error,
+                now=self._monotonic_clock(),
+                invalidate_reserve=isinstance(error, InvalidObservationBoundary),
+            )
         except SafetyPublicationError as publication_error:
             self._handle_publication_failure(publication_error, fail_safe=True)
             return False, False
@@ -452,9 +544,21 @@ class MonitorDaemon:
     ) -> tuple[bool, bool]:
         """Run fail-safe freshness handling before retaining a physical outage."""
         continued, _ = self._handle_poll_failure(error)
-        if not continued:
-            return False, False
-        return True, False
+        observation = error.observation
+        voltage = observation.battery_voltage_v
+        load = observation.load_percent
+        observation = replace(
+            observation,
+            battery_voltage_v=voltage
+            if voltage is not None and math.isfinite(voltage) and voltage > 0
+            else None,
+            load_percent=load
+            if load is not None and math.isfinite(load) and 0 <= load <= 100
+            else None,
+        )
+        completed = self._write_telemetry(observation, error.physical_kind)
+        self._run_model_feedback(completed)
+        return continued, False
 
     def _handle_publication_failure(
         self,
@@ -567,6 +671,7 @@ def build_daemon(
                 publisher=exporter,
                 telemetry_writer=telemetry_writer,
             ),
+            latch_path=virtual_ups_path.with_name(virtual_ups_path.name + ".latch"),
         )
     except BaseException:
         model.close()
@@ -611,32 +716,6 @@ def _validate_observation(observation: PhysicalObservation) -> None:
         raise RuntimeErrorBoundary("battery voltage is missing or invalid")
     if load is None or not math.isfinite(load) or not 0.0 <= load <= 100.0:
         raise RuntimeErrorBoundary("UPS load is missing or invalid")
-
-
-def _closed_episodes(
-    records: Sequence[Mapping[str, object]],
-) -> tuple[tuple[dict[str, object], ...], ...]:
-    completed: list[tuple[dict[str, object], ...]] = []
-    active: list[dict[str, object]] | None = None
-    for record in records:
-        flags = str(record.get("status", "")).split()
-        if "OB" in flags or "CAL" in flags:
-            active = active or []
-            active.append(dict(record))
-        elif active is not None and "OL" in flags:
-            active.append(dict(record))
-            completed.append(tuple(active))
-            active = None
-    return tuple(completed)
-
-
-def _event_start(records: Sequence[Mapping[str, object]]) -> str | None:
-    for record in records:
-        flags = str(record.get("status", "")).split()
-        at = record.get("at")
-        if ("OB" in flags or "CAL" in flags) and isinstance(at, str):
-            return at
-    return None
 
 
 def _utc(moment: datetime) -> datetime:

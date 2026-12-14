@@ -96,8 +96,47 @@ def test_recharge_eta_uses_durable_start_immediately_after_restart() -> None:
     assert estimator.estimate_seconds(current) == 11_880
 
 
+def test_recharge_eta_full_reading_ends_previous_cycle() -> None:
+    started = _observation("OL CHRG", battery_pct=30.0)
+    estimator = RechargeEtaEstimator(started.wall_time_utc, started.battery_pct)
+    assert estimator.estimate_seconds(_observation("OL CHRG", battery_pct=100.0)) is None
+    assert estimator.estimate_seconds(_observation("OL CHRG", battery_pct=95.0)) is None
+
+
+@pytest.mark.parametrize(("failure_age", "expected_eta"), [(1.0, "11880"), (3.0, "0")])
+def test_recharge_eta_retains_only_unexpired_cycle(
+    tmp_path: Path,
+    failure_age: float,
+    expected_eta: str,
+) -> None:
+    now = [0.0]
+    started = _observation("OL CHRG", battery_pct=30.0)
+    output = tmp_path / "ups.dev"
+    exporter = VirtualUpsExporter(
+        virtual_ups_path=output,
+        max_publication_age_s=2.0,
+        monotonic_clock=lambda: now[0],
+        recharge_start=started,
+    )
+    snapshot = _snapshot()
+    calculation = calculate_safety(
+        inputs=SafetyInputs(13.3, 20.0, BlackoutKind.ONLINE, 5), snapshot=snapshot
+    )
+    exporter.stage(PollPublicationContext(started, snapshot, calculation, 1.0))
+    exporter.publish(make_safety_publication(started, calculation))
+    now[0] = failure_age
+    exporter.handle_poll_failure(ConnectionError("down"))
+    recovered = replace(
+        _observation("OL CHRG", battery_pct=34.0),
+        wall_time_utc=started.wall_time_utc + timedelta(minutes=12),
+    )
+    exporter.stage(PollPublicationContext(recovered, snapshot, calculation, 1.0))
+    exporter.publish(make_safety_publication(recovered, calculation))
+    assert f"battery.recharge.runtime: {expected_eta}\n" in output.read_text()
+
+
 def _publish_online(exporter: VirtualUpsExporter) -> None:
-    observation = _observation()
+    observation = _observation(battery_pct=73.0)
     snapshot = _snapshot()
     calculation = calculate_safety(
         inputs=SafetyInputs(13.3, 20.0, BlackoutKind.ONLINE, 5),
@@ -144,7 +183,7 @@ def test_recharging_online_publication_uses_physical_charge_without_runtime(
     assert metrics["battery.runtime"] == ""
 
 
-def test_fully_online_publication_reports_full_charge(tmp_path: Path) -> None:
+def test_online_publication_reports_physical_charge(tmp_path: Path) -> None:
     metrics, calculation = _publish_metrics(
         tmp_path,
         status="OL",
@@ -152,7 +191,7 @@ def test_fully_online_publication_reports_full_charge(tmp_path: Path) -> None:
         battery_pct=73.0,
     )
 
-    assert metrics["battery.charge"] == "100"
+    assert metrics["battery.charge"] == "73"
     assert metrics["battery.recharge.runtime"] == "0"
     assert int(metrics["battery.runtime"]) == round(calculation.runtime_minutes * 60.0)
 
@@ -168,6 +207,23 @@ def test_outage_publication_keeps_modeled_charge_and_runtime(tmp_path: Path) -> 
     assert metrics["battery.charge"] == str(calculation.charge_percent)
     assert metrics["battery.charge"] != "73"
     assert int(metrics["battery.runtime"]) == round(calculation.runtime_minutes * 60.0)
+
+
+@pytest.mark.parametrize("status", ["OL OB CHRG", "OL CAL CHRG"])
+def test_conflicting_online_status_does_not_override_outage_metrics(
+    tmp_path: Path,
+    status: str,
+) -> None:
+    metrics, calculation = _publish_metrics(
+        tmp_path,
+        status=status,
+        blackout_kind=BlackoutKind.BLACKOUT_REAL,
+        battery_pct=73.0,
+    )
+
+    assert metrics["battery.charge"] == str(calculation.charge_percent)
+    assert int(metrics["battery.runtime"]) == round(calculation.runtime_minutes * 60.0)
+    assert metrics["battery.recharge.runtime"] == "0"
 
 
 def test_poll_loss_uses_grace_then_explicit_lb_fail_safe(tmp_path: Path) -> None:
@@ -190,7 +246,119 @@ def test_poll_loss_uses_grace_then_explicit_lb_fail_safe(tmp_path: Path) -> None
     assert stale.fail_safe_active
     assert "ups.status: OB DISCHRG LB" in (tmp_path / "ups.dev").read_text()
     assert "ups.safety.freshness: stale_failed" in (tmp_path / "ups.dev").read_text()
+    assert "ups.safety.lb_source: telemetry_loss" in (tmp_path / "ups.dev").read_text()
+    assert "ups.raw.status: none\n" in (tmp_path / "ups.dev").read_text()
     assert not exporter.watchdog_healthy
+
+
+def test_outage_loss_uses_remaining_margin_and_logs_once(tmp_path: Path, caplog) -> None:
+    now = [0.0]
+    output = tmp_path / "ups.dev"
+    exporter = VirtualUpsExporter(
+        virtual_ups_path=output, max_publication_age_s=30.0, monotonic_clock=lambda: now[0]
+    )
+    observation = _observation("OB DISCHRG")
+    snapshot = _snapshot()
+    calculation = calculate_safety(
+        inputs=SafetyInputs(13.3, 20.0, BlackoutKind.BLACKOUT_REAL, 5), snapshot=snapshot
+    )
+    calculation = replace(calculation, runtime_minutes=5.1)
+    exporter.stage(PollPublicationContext(observation, snapshot, calculation, 1.0))
+    exporter.publish(make_safety_publication(observation, calculation))
+
+    now[0] = 1.0
+    assert not exporter.handle_poll_failure(ConnectionError("down")).fail_safe_active
+    now[0] = 10.1
+    assert exporter.handle_poll_failure(ConnectionError("down")).fail_safe_active
+    exporter.handle_poll_failure(ConnectionError("still down"))
+    assert "ups.safety.lb_source: telemetry_loss" in output.read_text()
+    assert (
+        sum(
+            getattr(record, "event_type", None) == "safety_telemetry_loss_lb"
+            for record in caplog.records
+        )
+        == 1
+    )
+
+
+def test_outage_loss_preserves_existing_modeled_lb(tmp_path: Path) -> None:
+    now = [0.0]
+    output = tmp_path / "ups.dev"
+    exporter = VirtualUpsExporter(
+        virtual_ups_path=output, max_publication_age_s=2.0, monotonic_clock=lambda: now[0]
+    )
+    observation = _observation("OB DISCHRG")
+    snapshot = _snapshot()
+    calculation = calculate_safety(
+        inputs=SafetyInputs(10.8, 20.0, BlackoutKind.BLACKOUT_REAL, 5), snapshot=snapshot
+    )
+    exporter.stage(PollPublicationContext(observation, snapshot, calculation, 1.0))
+    exporter.publish(make_safety_publication(observation, calculation))
+    original = output.read_text()
+    assert " LB" in original
+
+    now[0] = 3.0
+    exporter.handle_poll_failure(ConnectionError("down"))
+    assert output.read_text() == original
+
+
+@pytest.mark.parametrize(
+    ("status", "kind", "percent", "timing"),
+    [
+        ("OL", BlackoutKind.ONLINE, 100.0, (44.0, 180.0)),
+        ("OL", BlackoutKind.ONLINE, 100.0, (9.0, 60.0)),
+        ("OB DISCHRG", BlackoutKind.BLACKOUT_REAL, 80.0, (5 + 10 / 60, 10.0)),
+        ("OB DISCHRG", BlackoutKind.BLACKOUT_REAL, None, (5 + 10 / 60, 10.0)),
+        ("OB CAL", BlackoutKind.BLACKOUT_TEST, 80.0, (2 + 10 / 60, 10.0)),
+        ("OL", BlackoutKind.ONLINE, 95.0, (44.0, 30.0)),
+        ("OL CHRG", BlackoutKind.ONLINE, 100.0, (44.0, 30.0)),
+        ("OL", BlackoutKind.ONLINE, None, (44.0, 30.0)),
+        ("OL OB", BlackoutKind.BLACKOUT_REAL, 100.0, (44.0, 30.0)),
+        ("OB CAL", BlackoutKind.BLACKOUT_TEST, 100.0, (44.0, 30.0)),
+        ("UNKNOWN", BlackoutKind.UNKNOWN, 100.0, (44.0, 30.0)),
+    ],
+)
+def test_loss_deadline_uses_eligible_last_reserve(
+    tmp_path: Path,
+    status: str,
+    kind: BlackoutKind,
+    percent: float | None,
+    timing: tuple[float, float],
+) -> None:
+    runtime, deadline = timing
+    now = [0.0]
+    exporter = VirtualUpsExporter(
+        virtual_ups_path=tmp_path / "ups.dev", monotonic_clock=lambda: now[0]
+    )
+    observation = _observation(status, battery_pct=percent)
+    snapshot = _snapshot()
+    calculation = calculate_safety(inputs=SafetyInputs(13.3, 20.0, kind, 5), snapshot=snapshot)
+    calculation = replace(calculation, runtime_minutes=runtime)
+    exporter.stage(PollPublicationContext(observation, snapshot, calculation, 1.0))
+    exporter.publish(make_safety_publication(observation, calculation))
+    now[0] = deadline - 0.01
+    assert not exporter.handle_poll_failure(ConnectionError("down")).fail_safe_active
+    now[0] = deadline + 0.001
+    assert exporter.handle_poll_failure(ConnectionError("still down")).fail_safe_active
+
+
+def test_invalid_observation_shortens_extended_deadline_without_reset(tmp_path: Path) -> None:
+    now = [0.0]
+    exporter = VirtualUpsExporter(
+        virtual_ups_path=tmp_path / "ups.dev", monotonic_clock=lambda: now[0]
+    )
+    observation = _observation("OL", battery_pct=100.0)
+    snapshot = _snapshot()
+    calculation = calculate_safety(
+        inputs=SafetyInputs(13.3, 20.0, BlackoutKind.ONLINE, 5), snapshot=snapshot
+    )
+    calculation = replace(calculation, runtime_minutes=44.0)
+    exporter.stage(PollPublicationContext(observation, snapshot, calculation, 1.0))
+    exporter.publish(make_safety_publication(observation, calculation))
+    now[0] = 31.0
+    assert exporter.handle_poll_failure(
+        ConnectionError("invalid"), invalidate_reserve=True
+    ).fail_safe_active
 
 
 @pytest.mark.parametrize(
@@ -392,6 +560,8 @@ def test_fresh_recovery_clears_only_publication_failure(tmp_path: Path) -> None:
     assert not freshness.fail_safe_active
     assert exporter.watchdog_healthy
     assert "ups.status: OL" in (tmp_path / "ups.dev").read_text()
+    assert "ups.safety.freshness: fresh" in (tmp_path / "ups.dev").read_text()
+    assert "ups.safety.failure_reason: none\n" in (tmp_path / "ups.dev").read_text()
 
 
 def test_failed_fail_safe_invalidates_old_output(tmp_path: Path, monkeypatch) -> None:
@@ -513,6 +683,7 @@ def test_fstat_failure_closes_fd_and_removes_owned_temp(
     real_open = os.open
     real_close = os.close
     real_lstat = os.lstat
+    real_fstat = os.fstat
 
     def tracking_open(*args, **kwargs) -> int:
         descriptor = real_open(*args, **kwargs)
@@ -524,8 +695,10 @@ def test_fstat_failure_closes_fd_and_removes_owned_temp(
         real_close(descriptor)
 
     def failing_fstat(descriptor: int):
-        fstat_calls.append(descriptor)
-        raise OSError("injected temporary fstat failure")
+        if opened and descriptor == opened[0][1] and descriptor not in closed:
+            fstat_calls.append(descriptor)
+            raise OSError("injected temporary fstat failure")
+        return real_fstat(descriptor)
 
     def tracking_lstat(path: str | Path, *args, **kwargs):
         lstat_paths.append(Path(path))
@@ -618,6 +791,7 @@ def test_both_identity_inspections_fail_and_leave_temp_unlinked(
     real_open = os.open
     real_close = os.close
     real_lstat = os.lstat
+    real_fstat = os.fstat
 
     def tracking_open(*args, **kwargs) -> int:
         descriptor = real_open(*args, **kwargs)
@@ -628,8 +802,10 @@ def test_both_identity_inspections_fail_and_leave_temp_unlinked(
         closed.append(descriptor)
         real_close(descriptor)
 
-    def failing_fstat(_descriptor: int) -> None:
-        raise OSError("injected temporary fstat failure")
+    def failing_fstat(descriptor: int):
+        if opened and descriptor == opened[0][1] and descriptor not in closed:
+            raise OSError("injected temporary fstat failure")
+        return real_fstat(descriptor)
 
     def failing_lstat(path: str | Path, *args, **kwargs):
         path_obj = Path(path)

@@ -212,7 +212,7 @@ def _natural_event(rows: Sequence[Mapping[str, Any]]) -> list[RawSample] | None:
         if sample is None:
             return None
         parsed.append(sample)
-    return parsed if len(parsed) >= 3 else None
+    return parsed if len(parsed) >= 3 and _contiguous(tuple(parsed)) else None
 
 
 def _load_step(event: list[RawSample]) -> tuple[float, str, float] | None:

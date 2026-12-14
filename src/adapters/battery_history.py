@@ -61,6 +61,35 @@ class BatteryHistory:
             raise ValueError(f"history must be stored as {HISTORY_FILENAME}")
         self._path = path
 
+    def recent_self_test_attempt(self, cutoff: datetime) -> bool:
+        return any(_parse_timestamp(at) >= cutoff for at in self.self_test_attempts())
+
+    def self_test_attempt(self, at: datetime) -> None:
+        self._append({"kind": "self_test_attempt", "at": canonical_timestamp(at.isoformat())})
+        directory_fd = os.open(self._path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+
+    def self_test_attempts(self) -> tuple[str, ...]:
+        if not self._path.exists():
+            return ()
+        content = self._path.read_text()
+        if content and not content.endswith("\n"):
+            raise ValueError("incomplete history record")
+        attempts = []
+        for line in content.splitlines():
+            record = json.loads(line)
+            if not isinstance(record, dict):
+                raise ValueError("history record must be an object")
+            if record.get("kind") == "self_test_attempt":
+                at = record.get("at")
+                if not isinstance(at, str):
+                    raise ValueError("self-test attempt timestamp is invalid")
+                attempts.append(canonical_timestamp(at))
+        return tuple(attempts)
+
     def episode(
         self,
         records: list[dict[str, Any]],
@@ -127,12 +156,9 @@ class BatteryHistory:
             if not isinstance(record, dict):
                 raise ValueError("history record must be an object")
             if record.get("kind") == "model_update":
-                changes = record.get("changes")
-                if (
-                    isinstance(changes, Mapping)
-                    and "physics.ir_compensation.k_volts_per_percent" in changes
-                ):
-                    last_update = canonical_timestamp(str(record["event_at"]))
+                cutoff = _ir_update_cutoff(record)
+                if cutoff is not None:
+                    last_update = max(last_update, cutoff) if last_update else cutoff
             elif record.get("kind") == "ir_observation":
                 rows.append(_canonical_observation(record))
         unique: dict[str, dict[str, Any]] = {}
@@ -204,12 +230,23 @@ class BatteryHistory:
         line = json.dumps(record, ensure_ascii=True, separators=(",", ":"), allow_nan=False) + "\n"
         fd = os.open(
             self._path,
-            os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_CLOEXEC", 0),
+            os.O_RDWR | os.O_APPEND | os.O_CREAT | getattr(os, "O_CLOEXEC", 0),
             0o600,
         )
         try:
-            os.write(fd, line.encode("utf-8"))
-            os.fsync(fd)
+            start = os.fstat(fd).st_size
+            if start and os.pread(fd, 1, start - 1) != b"\n":
+                raise ValueError("incomplete history record")
+            data = line.encode("utf-8")
+            try:
+                written = os.write(fd, data)
+                if written != len(data):
+                    raise OSError("incomplete history write")
+                os.fsync(fd)
+            except OSError:
+                os.ftruncate(fd, start)
+                os.fsync(fd)
+                raise
         finally:
             os.close(fd)
 
@@ -399,6 +436,18 @@ def _finite_float(value: Any) -> float | None:
 def canonical_timestamp(value: str) -> str:
     """Return the canonical UTC event key, with exactly one-second precision."""
     return utc_second(value)
+
+
+def _ir_update_cutoff(record: Mapping[str, Any]) -> str | None:
+    changes = record.get("changes")
+    if not isinstance(changes, Mapping) or not changes:
+        raise ValueError("model update changes must be a non-empty object")
+    if "physics.ir_compensation.k_volts_per_percent" not in changes:
+        return None
+    evidence_at = record.get("evidence_at")
+    if not isinstance(evidence_at, str):
+        raise ValueError("IR model update evidence timestamp is missing")
+    return canonical_timestamp(evidence_at)
 
 
 def _parse_timestamp(value: str) -> datetime:
