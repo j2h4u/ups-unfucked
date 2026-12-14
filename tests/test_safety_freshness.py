@@ -136,7 +136,7 @@ def test_recharge_eta_retains_only_unexpired_cycle(
 
 
 def _publish_online(exporter: VirtualUpsExporter) -> None:
-    observation = _observation()
+    observation = _observation(battery_pct=73.0)
     snapshot = _snapshot()
     calculation = calculate_safety(
         inputs=SafetyInputs(13.3, 20.0, BlackoutKind.ONLINE, 5),
@@ -268,7 +268,7 @@ def test_outage_loss_uses_remaining_margin_and_logs_once(tmp_path: Path, caplog)
 
     now[0] = 1.0
     assert not exporter.handle_poll_failure(ConnectionError("down")).fail_safe_active
-    now[0] = 6.1
+    now[0] = 10.1
     assert exporter.handle_poll_failure(ConnectionError("down")).fail_safe_active
     exporter.handle_poll_failure(ConnectionError("still down"))
     assert "ups.safety.lb_source: telemetry_loss" in output.read_text()
@@ -300,6 +300,65 @@ def test_outage_loss_preserves_existing_modeled_lb(tmp_path: Path) -> None:
     now[0] = 3.0
     exporter.handle_poll_failure(ConnectionError("down"))
     assert output.read_text() == original
+
+
+@pytest.mark.parametrize(
+    ("status", "kind", "percent", "timing"),
+    [
+        ("OL", BlackoutKind.ONLINE, 100.0, (44.0, 180.0)),
+        ("OL", BlackoutKind.ONLINE, 100.0, (9.0, 60.0)),
+        ("OB DISCHRG", BlackoutKind.BLACKOUT_REAL, 80.0, (5 + 10 / 60, 10.0)),
+        ("OB DISCHRG", BlackoutKind.BLACKOUT_REAL, None, (5 + 10 / 60, 10.0)),
+        ("OB CAL", BlackoutKind.BLACKOUT_TEST, 80.0, (2 + 10 / 60, 10.0)),
+        ("OL", BlackoutKind.ONLINE, 95.0, (44.0, 30.0)),
+        ("OL CHRG", BlackoutKind.ONLINE, 100.0, (44.0, 30.0)),
+        ("OL", BlackoutKind.ONLINE, None, (44.0, 30.0)),
+        ("OL OB", BlackoutKind.BLACKOUT_REAL, 100.0, (44.0, 30.0)),
+        ("OB CAL", BlackoutKind.BLACKOUT_TEST, 100.0, (44.0, 30.0)),
+        ("UNKNOWN", BlackoutKind.UNKNOWN, 100.0, (44.0, 30.0)),
+    ],
+)
+def test_loss_deadline_uses_eligible_last_reserve(
+    tmp_path: Path,
+    status: str,
+    kind: BlackoutKind,
+    percent: float | None,
+    timing: tuple[float, float],
+) -> None:
+    runtime, deadline = timing
+    now = [0.0]
+    exporter = VirtualUpsExporter(
+        virtual_ups_path=tmp_path / "ups.dev", monotonic_clock=lambda: now[0]
+    )
+    observation = _observation(status, battery_pct=percent)
+    snapshot = _snapshot()
+    calculation = calculate_safety(inputs=SafetyInputs(13.3, 20.0, kind, 5), snapshot=snapshot)
+    calculation = replace(calculation, runtime_minutes=runtime)
+    exporter.stage(PollPublicationContext(observation, snapshot, calculation, 1.0))
+    exporter.publish(make_safety_publication(observation, calculation))
+    now[0] = deadline - 0.01
+    assert not exporter.handle_poll_failure(ConnectionError("down")).fail_safe_active
+    now[0] = deadline + 0.001
+    assert exporter.handle_poll_failure(ConnectionError("still down")).fail_safe_active
+
+
+def test_invalid_observation_shortens_extended_deadline_without_reset(tmp_path: Path) -> None:
+    now = [0.0]
+    exporter = VirtualUpsExporter(
+        virtual_ups_path=tmp_path / "ups.dev", monotonic_clock=lambda: now[0]
+    )
+    observation = _observation("OL", battery_pct=100.0)
+    snapshot = _snapshot()
+    calculation = calculate_safety(
+        inputs=SafetyInputs(13.3, 20.0, BlackoutKind.ONLINE, 5), snapshot=snapshot
+    )
+    calculation = replace(calculation, runtime_minutes=44.0)
+    exporter.stage(PollPublicationContext(observation, snapshot, calculation, 1.0))
+    exporter.publish(make_safety_publication(observation, calculation))
+    now[0] = 31.0
+    assert exporter.handle_poll_failure(
+        ConnectionError("invalid"), invalidate_reserve=True
+    ).fail_safe_active
 
 
 @pytest.mark.parametrize(

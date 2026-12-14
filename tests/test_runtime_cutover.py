@@ -102,8 +102,10 @@ class _Publisher:
     def invalidate_output(self) -> None:
         return None
 
-    def handle_poll_failure(self, _error: BaseException, *, now: float | None = None) -> object:
-        del now
+    def handle_poll_failure(
+        self, _error: BaseException, *, now: float | None = None, invalidate_reserve: bool = False
+    ) -> object:
+        del now, invalidate_reserve
         return None
 
     @property

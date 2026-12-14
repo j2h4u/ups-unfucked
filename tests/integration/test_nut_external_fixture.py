@@ -11,14 +11,16 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
 import pytest
 
-from src.virtual_ups_exporter import VirtualUpsExporter
-from tests.test_safety_freshness import _publish_online
+from src.application.safety import SafetyInputs, calculate_safety, make_safety_publication
+from src.domain.values import BlackoutKind
+from src.virtual_ups_exporter import PollPublicationContext, VirtualUpsExporter
+from tests.test_safety_freshness import _observation, _snapshot
 
 WAIT_SECONDS = 8.0
 COMMAND_TIMEOUT_SECONDS = 1.0
@@ -448,7 +450,20 @@ def test_exporter_loss_recovery_and_expiry_reach_upsmon(nut_sandbox: NutSandbox)
         max_publication_age_s=30,
         monotonic_clock=lambda: now[0],
     )
-    _publish_online(exporter)
+    observation = _observation()
+    snapshot = _snapshot()
+    calculation = replace(
+        calculate_safety(
+            inputs=SafetyInputs(13.3, 20.0, BlackoutKind.ONLINE, 5), snapshot=snapshot
+        ),
+        runtime_minutes=44.0,
+    )
+
+    def publish_online() -> None:
+        exporter.stage(PollPublicationContext(observation, snapshot, calculation, 1.0))
+        exporter.publish(make_safety_publication(observation, calculation))
+
+    publish_online()
     nut_sandbox.write_config()
     nut_sandbox.start_driver()
     nut_sandbox.start_server()
@@ -456,17 +471,17 @@ def test_exporter_loss_recovery_and_expiry_reach_upsmon(nut_sandbox: NutSandbox)
     nut_sandbox.start_monitor()
     nut_sandbox.wait_for(lambda: (nut_sandbox.pid / "upsmon.pid").exists(), "monitor startup")
 
-    now[0] = 10
+    now[0] = 36
     exporter.handle_poll_failure(ConnectionError("physical input unavailable"))
     assert nut_sandbox.status() == "OL"
     assert not nut_sandbox.shutdown_marker.exists()
-    _publish_online(exporter)
-    now[0] = 31
+    publish_online()
+    now[0] = 215
     exporter.handle_poll_failure(ConnectionError("physical input unavailable again"))
     assert nut_sandbox.status() == "OL"
     assert not nut_sandbox.shutdown_marker.exists()
 
-    now[0] = 41
+    now[0] = 216
     exporter.handle_poll_failure(ConnectionError("physical input unavailable too long"))
     nut_sandbox.wait_for(lambda: "LB" in (nut_sandbox.status() or ""), "exported low battery")
     nut_sandbox.wait_for(nut_sandbox.shutdown_marker.exists, "safe shutdown marker")

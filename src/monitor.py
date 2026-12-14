@@ -105,6 +105,7 @@ class PollPublisher(Protocol):
         error: BaseException,
         *,
         now: float | None = None,
+        invalidate_reserve: bool = False,
     ) -> object: ...
 
     @property
@@ -527,7 +528,11 @@ class MonitorDaemon:
             extra={"event_type": "poll_unavailable"},
         )
         try:
-            self._publisher.handle_poll_failure(error, now=self._monotonic_clock())
+            self._publisher.handle_poll_failure(
+                error,
+                now=self._monotonic_clock(),
+                invalidate_reserve=isinstance(error, InvalidObservationBoundary),
+            )
         except SafetyPublicationError as publication_error:
             self._handle_publication_failure(publication_error, fail_safe=True)
             return False, False

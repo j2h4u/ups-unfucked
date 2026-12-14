@@ -59,6 +59,62 @@ class PollPublicationContext:
     shutdown_threshold_minutes: int = 5
 
 
+def _publication_grace_s(context: PollPublicationContext, baseline_s: float) -> float:
+    observation = context.observation
+    status = set(observation.raw_status.split())
+    runtime = context.calculation.runtime_minutes
+    model = context.snapshot
+    fallback_s = baseline_s
+    if context.calculation.event_class != BlackoutKind.ONLINE and math.isfinite(runtime):
+        threshold = (
+            context.shutdown_threshold_minutes
+            if context.calculation.event_class == BlackoutKind.BLACKOUT_REAL
+            else SAFETY_LB_FLOOR_MINUTES
+        )
+        fallback_s = min(baseline_s, max(0.0, (runtime - threshold) * 60.0))
+    values = (observation.battery_voltage_v, observation.load_percent, observation.battery_pct)
+    if any(value is None or not math.isfinite(value) for value in values):
+        return fallback_s
+    assert observation.battery_voltage_v is not None
+    assert observation.load_percent is not None
+    assert observation.battery_pct is not None
+    if not (
+        observation.battery_voltage_v > 0
+        and 0 < observation.load_percent <= 100
+        and 0 <= observation.battery_pct <= 100
+        and math.isfinite(runtime)
+        and runtime > 0
+        and all(
+            math.isfinite(value) and value > 0
+            for value in (
+                model.rated_capacity_ah,
+                model.nominal_voltage_v,
+                model.nominal_power_watts,
+                model.peukert_exponent,
+            )
+        )
+        and math.isfinite(model.ir_k_v_per_pp)
+        and math.isfinite(model.ir_reference_load_percent)
+    ):
+        return fallback_s
+    online = (
+        context.calculation.event_class == BlackoutKind.ONLINE
+        and status == {"OL"}
+        and observation.battery_pct == 100
+    )
+    outage = (
+        context.calculation.event_class == BlackoutKind.BLACKOUT_REAL
+        and "OB" in status
+        and status <= {"OB", "DISCHRG"}
+    )
+    if not online and not outage:
+        return fallback_s
+    surplus_s = max(0.0, (runtime - context.shutdown_threshold_minutes) * 60.0)
+    cap_s = (context.shutdown_threshold_minutes - SAFETY_LB_FLOOR_MINUTES) * 60.0
+    grace_s = min(cap_s, max(baseline_s, surplus_s / 4.0))
+    return min(grace_s, surplus_s) if outage else grace_s
+
+
 @dataclass(slots=True)
 class RechargeEtaEstimator:
     """Estimate time to full from the observed slope of this recharge."""
@@ -120,7 +176,6 @@ class VirtualUpsExporter:
             raise ValueError("publication_deadline_s must be positive and finite")
         self.virtual_ups_path = Path(virtual_ups_path)
         self._max_publication_age_s = max_publication_age_s
-        self._shutdown_threshold_minutes = 5
         self._publication_deadline_s = publication_deadline_s
         self._monotonic_clock = monotonic_clock
         self._lock = Lock()
@@ -175,10 +230,12 @@ class VirtualUpsExporter:
                     f"virtual UPS publication failed: {self._last_error}"
                 ) from exc
             self._last_publication = publication
-            self._shutdown_threshold_minutes = context.shutdown_threshold_minutes
             self._poll_error = None
             self._refresh_error_locked()
-            self._freshness_tracker.record_success(self._monotonic_clock())
+            self._freshness_tracker.record_success(
+                self._monotonic_clock(),
+                max_age_s=_publication_grace_s(context, self._max_publication_age_s),
+            )
             self._staged = None
 
     def handle_poll_failure(
@@ -186,11 +243,14 @@ class VirtualUpsExporter:
         error: BaseException,
         *,
         now: float | None = None,
+        invalidate_reserve: bool = False,
     ) -> PublicationFreshness:
         """Apply grace then publish explicit low-battery fail-safe output."""
         with self._lock:
             self._poll_error = _bounded_error(error)
             self._refresh_error_locked()
+            if invalidate_reserve:
+                self._freshness_tracker.limit_to_baseline()
             freshness = self._freshness_locked(self._monotonic_clock() if now is None else now)
             if freshness.state == PublicationFreshnessState.FRESH:
                 self._freshness_tracker.mark_temporarily_unavailable()
@@ -207,22 +267,6 @@ class VirtualUpsExporter:
                 return freshness
             if self._freshness_tracker.fail_safe_active:
                 return freshness
-            if (
-                publication is not None
-                and publication.event_class != BlackoutKind.ONLINE
-                and freshness.age_s is not None
-            ):
-                threshold = (
-                    self._shutdown_threshold_minutes
-                    if publication.event_class == BlackoutKind.BLACKOUT_REAL
-                    else SAFETY_LB_FLOOR_MINUTES
-                )
-                remaining_s = (publication.modeled_runtime_minutes - threshold) * 60.0
-                if freshness.age_s >= remaining_s:
-                    self._freshness_tracker.mark_stale(fail_safe_active=False)
-                    freshness = self._freshness_locked(
-                        self._monotonic_clock() if now is None else now
-                    )
             if freshness.state == PublicationFreshnessState.TEMPORARILY_UNAVAILABLE:
                 return freshness
             self._recharge_eta.reset()

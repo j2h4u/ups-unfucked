@@ -27,12 +27,16 @@ compact and honest.
   count toward the cooldown; an attempt is not proof that discharge occurred. Captured samples are
   operational evidence, never a capacity or battery-health claim.
 - Virtual low-battery status is based on the configured shutdown threshold or a two-minute hard
-  floor. If polling fails after a prior publication, stale output can trigger a synthetic critical
-  status after 30 seconds, or earlier during battery operation when the remaining modeled reserve
-  margin is smaller. This is a telemetry-loss fail-safe, not a physical battery-state reading.
-  Existing modeled low-battery output is preserved. Raw firmware `LB` is observed separately; it
-  is not the modeled threshold. On mains, `battery.charge` reports the UPS's value rather than
-  inventing 100%; unavailable measurements remain unknown.
+  floor. On telemetry loss, known-full online readings and credible battery-operation readings
+  use the last modeled runtime: the wait is one quarter of runtime above the configured shutdown
+  reserve, capped by the gap between that reserve and the two-minute hard floor (180 seconds with
+  the default five-minute reserve). Near the threshold, the wait is shorter. Missing, unreliable,
+  partial, or charging readings use the normal 30-second fallback. Time is measured from the last
+  successful publication; repeated errors do not restart it. A synthetic critical status is a
+  telemetry-loss fail-safe, not a physical battery-state reading. Existing modeled low-battery
+  output is preserved. Raw firmware `LB` is observed separately; it is not the modeled threshold.
+  Model runtime is an estimate, not a guarantee. On mains, `battery.charge` reports the UPS's value
+  rather than inventing 100%; unavailable measurements remain unknown.
 - `scripts/blackout-history.py` reconstructs recorded outages from raw telemetry and marks
   ambiguous discharges as unclassified. The installer configures and verifies the service and NUT
   integration; optional user MOTD installation is separate.
