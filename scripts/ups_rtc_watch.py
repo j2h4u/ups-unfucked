@@ -6,6 +6,7 @@ import os
 import select
 import stat
 import subprocess
+import tempfile
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -69,15 +70,19 @@ def telemetry_loss(path, now):
 
 
 def publish_result(state, record):
-    temporary = state / "rtc-result.tmp"
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o640)
-    with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        os.fchmod(stream.fileno(), 0o640)
-        json.dump(record, stream)
-        stream.write("\n")
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, state / "rtc-result.json")
+    fd, name = tempfile.mkstemp(prefix=".rtc-result-", dir=state)
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(record, stream)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.fchmod(stream.fileno(), 0o640)
+            os.fsync(stream.fileno())
+        os.replace(temporary, state / "rtc-result.json")
+    finally:
+        temporary.unlink(missing_ok=True)
     _sync_directory(state)
     print("UPS_RTC_RESULT " + json.dumps(record), flush=True)
 

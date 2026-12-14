@@ -2,6 +2,8 @@ import json
 import os
 from types import SimpleNamespace
 
+import pytest
+
 from scripts import ups_rtc_watch as rtc
 
 
@@ -30,6 +32,19 @@ def test_attempt_is_durable_one_shot_and_preserves_existing_alarm(tmp_path):
     assert json.loads((tmp_path / "rtc-result.json").read_text()) == record
     assert (tmp_path / "rtc-result.json").stat().st_mode & 0o777 == 0o640
     assert (tmp_path / "rtc-attempted").exists()
+
+
+def test_unfinished_result_is_private_and_removed_after_failure(tmp_path, monkeypatch):
+    def fail_write(_record, stream):
+        stream.write("partial")
+        stream.flush()
+        assert os.fstat(stream.fileno()).st_mode & 0o777 == 0o600
+        raise OSError("simulated write failure")
+
+    monkeypatch.setattr(rtc.json, "dump", fail_write)
+    with pytest.raises(OSError, match="simulated write failure"):
+        rtc.publish_result(tmp_path, {"result": "error"})
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_arm_and_never_retry_after_failed_write(tmp_path):
