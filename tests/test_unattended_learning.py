@@ -5,10 +5,12 @@ import pytest
 
 from src.adapters.model_owner import ModelOwner
 from src.adapters.telemetry_jsonl import TelemetryJsonlWriter
+from src.application.episode_tracker import EpisodeTracker
 from src.domain.model_feedback import extract_ir_observation
 from src.domain.values import BlackoutKind, PhysicalObservation
+from src.runtime_feedback import RuntimeFeedback
 from tests.domain.test_model_feedback import _rows
-from tests.test_runtime_cutover import _daemon, _Model
+from tests.test_runtime_cutover import _Model
 
 
 def _episode(day: int, delta_voltage: float) -> tuple[dict[str, object], ...]:
@@ -23,16 +25,19 @@ def test_learning_survives_restart_and_uses_evidence_once(tmp_path) -> None:
     episodes = tuple(_episode(day, delta) for day, delta in enumerate((-0.36, -0.24, -0.24, -0.24)))
     model = _Model()
     writer = TelemetryJsonlWriter(tmp_path)
-    daemon = _daemon(tmp_path, (), writer, model)
+    feedback = RuntimeFeedback(writer, model, writer.restore_records())
     for episode in episodes[:3]:
-        daemon._apply_feedback((episode,))
+        feedback.completed(episode, BlackoutKind.BLACKOUT_REAL)
     assert model.apply_calls == []
 
-    restarted = _daemon(tmp_path, (), TelemetryJsonlWriter(tmp_path), model)
-    restarted._apply_feedback(episodes)
+    restarted_writer = TelemetryJsonlWriter(tmp_path)
+    restarted = RuntimeFeedback(restarted_writer, model, restarted_writer.restore_records())
+    for episode in episodes:
+        restarted.completed(episode, BlackoutKind.BLACKOUT_REAL)
     assert model.ir_k == pytest.approx(0.013)
     assert len(model.apply_calls) == 1
-    restarted._apply_feedback(episodes)
+    for episode in episodes:
+        restarted.completed(episode, BlackoutKind.BLACKOUT_REAL)
     assert len(model.apply_calls) == 1
     rows = [json.loads(line) for line in (tmp_path / "history.jsonl").read_text().splitlines()]
     assert sum(row["kind"] == "ir_observation" for row in rows) == 4
@@ -49,12 +54,14 @@ def test_replay_does_not_apply_future_evidence_to_old_event(tmp_path) -> None:
         assert observation is not None
         writer.record_ir_observation(observation)
     model = _Model()
-    daemon = _daemon(tmp_path, (), TelemetryJsonlWriter(tmp_path), model)
-    daemon._apply_feedback(episodes)
+    feedback = RuntimeFeedback(writer, model, writer.restore_records())
+    for episode in episodes:
+        feedback.completed(episode, BlackoutKind.BLACKOUT_REAL)
     assert len(model.apply_calls) == 1
     assert model.receipt is not None
     assert model.receipt["event_at"] == "2026-08-24T00:00:00Z"
-    daemon._apply_feedback(episodes)
+    for episode in episodes:
+        feedback.completed(episode, BlackoutKind.BLACKOUT_REAL)
     assert len(model.apply_calls) == 1
 
 
@@ -62,8 +69,9 @@ def test_raw_journal_replays_after_crash_with_real_model_owner(tmp_path) -> None
     path = tmp_path / "model.json"
     owner = ModelOwner.open_runtime(path, create_if_missing=True)
     writer = TelemetryJsonlWriter(tmp_path)
-    daemon = _daemon(tmp_path, (), writer, owner)
-    daemon._run_model_feedback(None)
+    tracker = EpisodeTracker()
+    feedback = RuntimeFeedback(writer, owner, writer.restore_records())
+    feedback.replay()
     episodes = tuple(_episode(day, delta) for day, delta in enumerate((-0.36, -0.24, -0.24, -0.24)))
     for index, episode in enumerate(episodes):
         for row in episode:
@@ -79,13 +87,15 @@ def test_raw_journal_replays_after_crash_with_real_model_owner(tmp_path) -> None
                 runtime_s=600.0,
                 output_v=230.0,
             )
-            writer.write(
+            update = tracker.observe(
                 observation, BlackoutKind.BLACKOUT_REAL if "OB" in status else BlackoutKind.ONLINE
             )
-        completed = writer.take_completed_episode()
+            writer.persist_rows(update)
+            writer.persist_summary(update)
+        completed = update.completed
         assert completed is not None
         if index < 3:
-            daemon._run_model_feedback(completed)
+            feedback.completed(completed, BlackoutKind.BLACKOUT_REAL)
     assert owner.current_snapshot().ir_k_v_per_pp == 0.015
     assert len(writer.ir_observations()) == 3
     raw_before = (tmp_path / "telemetry.jsonl").read_bytes()
@@ -93,14 +103,13 @@ def test_raw_journal_replays_after_crash_with_real_model_owner(tmp_path) -> None
 
     owner = ModelOwner.open_runtime(path)
     try:
-        restarted = _daemon(tmp_path, (), TelemetryJsonlWriter(tmp_path), owner)
-        restarted._run_model_feedback(None)
-        assert restarted._feedback_replayed
+        restarted_writer = TelemetryJsonlWriter(tmp_path)
+        restarted = RuntimeFeedback(restarted_writer, owner, restarted_writer.restore_records())
+        restarted.replay()
         assert owner.current_snapshot().ir_k_v_per_pp == pytest.approx(0.013)
         assert (tmp_path / "telemetry.jsonl").read_bytes() == raw_before
         first_model = path.read_bytes()
-        restarted._feedback_replayed = False
-        restarted._run_model_feedback(None)
+        restarted.replay()
         assert path.read_bytes() == first_model
         history = [
             json.loads(line) for line in (tmp_path / "history.jsonl").read_text().splitlines()
@@ -112,7 +121,8 @@ def test_raw_journal_replays_after_crash_with_real_model_owner(tmp_path) -> None
 
     owner = ModelOwner.open_runtime(path)
     try:
-        _daemon(tmp_path, (), TelemetryJsonlWriter(tmp_path), owner)._run_model_feedback(None)
+        restarted_writer = TelemetryJsonlWriter(tmp_path)
+        RuntimeFeedback(restarted_writer, owner, restarted_writer.restore_records()).replay()
         assert path.read_bytes() == first_model
     finally:
         owner.close()

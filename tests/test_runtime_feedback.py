@@ -1,0 +1,66 @@
+from datetime import datetime, timedelta
+
+import pytest
+
+from src.adapters.telemetry_jsonl import TelemetryJsonlWriter
+from src.domain.values import BlackoutKind
+from src.runtime_feedback import RuntimeFeedback
+from tests.domain.test_model_feedback import _rows
+from tests.test_runtime_cutover import _Model
+
+
+def _episode(day):
+    rows = _rows(delta_voltage=-0.24)
+    for row in rows:
+        at = datetime.fromisoformat(str(row["at"]).replace("Z", "+00:00"))
+        row["at"] = (at + timedelta(days=day)).isoformat().replace("+00:00", "Z")
+    return tuple(rows)
+
+
+def test_feedback_reconciles_failed_receipt_without_reusing_evidence(tmp_path, monkeypatch):
+    writer = TelemetryJsonlWriter(tmp_path)
+    model = _Model()
+    feedback = RuntimeFeedback(writer, model, ())
+    episodes = tuple(_episode(day) for day in range(3))
+    for episode in episodes[:2]:
+        feedback.completed(episode, BlackoutKind.BLACKOUT_REAL)
+    original = writer.upsert_model_update
+
+    def fail(_receipt):
+        raise OSError("history unavailable")
+
+    monkeypatch.setattr(writer, "upsert_model_update", fail)
+    with pytest.raises(OSError, match="history unavailable"):
+        feedback.completed(episodes[2], BlackoutKind.BLACKOUT_REAL)
+    assert model.ir_k == pytest.approx(0.013)
+    monkeypatch.setattr(writer, "upsert_model_update", original)
+    feedback.completed(episodes[2], BlackoutKind.BLACKOUT_REAL)
+    assert len(model.apply_calls) == 1
+    assert writer.ir_observations() == []
+    restarted = RuntimeFeedback(writer, model, tuple(row for ep in episodes for row in ep))
+    restarted.replay()
+    assert len(model.apply_calls) == 1
+
+
+def test_self_test_episode_is_not_learned_on_replay(tmp_path):
+    writer = TelemetryJsonlWriter(tmp_path)
+    model = _Model()
+    feedback = RuntimeFeedback(writer, model, ())
+    episode = _episode(0)
+    feedback.remember_rows(episode)
+    feedback.completed(episode, BlackoutKind.BLACKOUT_TEST)
+    feedback.replay()
+    assert writer.ir_observations() == []
+
+
+def test_learning_stops_when_storage_has_a_gap(tmp_path):
+    writer = TelemetryJsonlWriter(tmp_path)
+    model = _Model()
+    allowed = [True]
+    feedback = RuntimeFeedback(writer, model, (), allowed=lambda: allowed[0])
+    for day in range(2):
+        feedback.completed(_episode(day), BlackoutKind.BLACKOUT_REAL)
+    allowed[0] = False
+    feedback.completed(_episode(2), BlackoutKind.BLACKOUT_REAL)
+    assert len(writer.ir_observations()) == 2
+    assert model.apply_calls == []

@@ -8,6 +8,7 @@ from src.battery_math.lut import FrozenLut
 
 MIN_IR_K = 0.005
 MAX_IR_K = 0.040
+PRE_DISCHARGE_WINDOW_SECONDS = 30
 
 
 class BlackoutKind(StrEnum):

@@ -1,84 +1,148 @@
-"""Exercise the storage worker independently of the safety polling loop."""
+"""Exercise ordered repository storage independently of safety polling."""
 
-import logging
 import threading
+import time
+from pathlib import Path
+from unittest.mock import Mock
 
-import src.background_storage as background_storage
-from src.background_storage import BackgroundStorage
+import src.runtime_repository as runtime_repository
+from src.adapters.telemetry_jsonl import TelemetryJsonlWriter
+from src.domain.values import BlackoutKind
+from src.monitor_config import Config
+from src.runtime_repository import RuntimeRepository
+from tests.test_runtime_cutover import _observation
 
 
-def test_full_queue_reports_gap_and_drains_in_order(caplog) -> None:
+def _repository(path: Path, *, on_error: Mock, close: Mock) -> RuntimeRepository:
+    model = Mock()
+    model.close = close
+    model.last_feedback.return_value = None
+    return RuntimeRepository(
+        Config(model_dir=path),
+        model,
+        on_error=on_error,
+        clear_error=Mock(),
+        restore_recharge=Mock(),
+    )
+
+
+def _wait_ready(worker: RuntimeRepository) -> None:
+    deadline = time.monotonic() + 2
+    while not worker.learning_allowed and time.monotonic() < deadline:
+        time.sleep(0.001)
+    assert worker.learning_allowed
+
+
+def _submit(worker: RuntimeRepository, index: int) -> None:
+    worker.observe(
+        _observation("OB DISCHRG", 90.0, wall_offset_sec=index),
+        BlackoutKind.BLACKOUT_REAL,
+        index,
+        True,
+    )
+
+
+def test_full_queue_reports_gap_and_drains_in_order(tmp_path, monkeypatch) -> None:
     entered = threading.Event()
     release = threading.Event()
-    closed = threading.Event()
-    seen: list[int] = []
-    worker = BackgroundStorage(closed.set)
+    seen: list[str] = []
+    errors, close = Mock(), Mock()
 
-    def blocked() -> None:
-        entered.set()
-        release.wait(10)
+    def persist(_writer, update) -> None:
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(10)
+        seen.extend(str(row["at"]) for row in update.rows)
 
+    monkeypatch.setattr(TelemetryJsonlWriter, "persist_rows", persist)
+    worker = _repository(tmp_path, on_error=errors, close=close)
     worker.start()
     try:
-        assert worker.submit(blocked)
+        _wait_ready(worker)
+        _submit(worker, 0)
         assert entered.wait(2)
-        for index in range(3600):
-            assert worker.submit(lambda index=index: seen.append(index))
-        with caplog.at_level(logging.CRITICAL):
-            assert not worker.submit(lambda: seen.append(-1))
-            assert not worker.submit(lambda: seen.append(-2))
+        for index in range(1, 3601):
+            _submit(worker, index)
+        _submit(worker, 3601)
+        _submit(worker, 3602)
         assert worker.skipped == 2
         assert not worker.learning_allowed
-        assert "samples are being skipped" in caplog.text
+        errors.assert_called_once()
+        assert "samples skipped" in errors.call_args.args[0]
     finally:
         release.set()
         worker.stop()
-    assert closed.is_set()
-    assert seen == list(range(3600))
+    close.assert_called_once()
+    assert seen == [
+        _observation("OB DISCHRG", 90.0, wall_offset_sec=index)
+        .wall_time_utc.isoformat(timespec="seconds")
+        .replace("+00:00", "Z")
+        for index in range(3601)
+    ]
 
 
-def test_worker_exception_disables_learning_but_next_job_runs(caplog) -> None:
+def test_worker_exception_disables_learning_and_retries_in_order(tmp_path, monkeypatch) -> None:
+    failed = threading.Event()
     completed = threading.Event()
-    closed = threading.Event()
-    worker = BackgroundStorage(closed.set)
+    seen: list[str] = []
+    close = Mock()
 
-    def fail() -> None:
-        raise ValueError("storage failed")
+    def on_error(_message) -> None:
+        failed.set()
 
+    def persist(_writer, update) -> None:
+        if not failed.is_set():
+            raise ValueError("storage failed")
+        seen.extend(str(row["at"]) for row in update.rows)
+        if len(seen) == 2:
+            completed.set()
+
+    monkeypatch.setattr(TelemetryJsonlWriter, "persist_rows", persist)
+    monkeypatch.setattr(runtime_repository, "_RETRY_SECONDS", 0.2)
+    worker = _repository(tmp_path, on_error=on_error, close=close)
     worker.start()
     try:
-        assert worker.submit(fail)
-        assert worker.submit(completed.set)
-        assert completed.wait(2)
+        _wait_ready(worker)
+        _submit(worker, 0)
+        assert failed.wait(2)
         assert not worker.learning_allowed
-        assert "Storage worker failed" in caplog.text
+        _submit(worker, 1)
+        assert completed.wait(2)
+        assert seen == ["2026-08-22T00:00:00Z", "2026-08-22T00:00:01Z"]
     finally:
         worker.stop()
-    assert closed.is_set()
+    close.assert_called_once()
 
 
-def test_stop_timeout_defers_close_until_worker_drains(monkeypatch, caplog) -> None:
+def test_stop_timeout_defers_model_close_until_worker_drains(tmp_path, monkeypatch, caplog) -> None:
     entered = threading.Event()
     release = threading.Event()
     closed = threading.Event()
     seen: list[str] = []
-    worker = BackgroundStorage(lambda: (seen.append("close"), closed.set()))
 
-    def blocked() -> None:
-        entered.set()
-        release.wait(10)
-        seen.append("first")
+    def persist(_writer, update) -> None:
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(10)
+        seen.extend(str(row["at"]) for row in update.rows)
 
-    monkeypatch.setattr(background_storage, "SHUTDOWN_DRAIN_SECONDS", 0.0)
+    def close() -> None:
+        seen.append("close")
+        closed.set()
+
+    monkeypatch.setattr(TelemetryJsonlWriter, "persist_rows", persist)
+    monkeypatch.setattr(runtime_repository, "_DRAIN_SECONDS", 0.0)
+    worker = _repository(tmp_path, on_error=Mock(), close=close)
     worker.start()
     try:
-        assert worker.submit(blocked)
+        _wait_ready(worker)
+        _submit(worker, 0)
         assert entered.wait(2)
-        assert worker.submit(lambda: seen.append("second"))
+        _submit(worker, 1)
         worker.stop()
         assert not closed.is_set()
         assert "model ownership retained" in caplog.text
     finally:
         release.set()
     assert closed.wait(2)
-    assert seen == ["first", "second", "close"]
+    assert seen == ["2026-08-22T00:00:00Z", "2026-08-22T00:00:01Z", "close"]

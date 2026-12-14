@@ -7,25 +7,33 @@ physical NUT -> one-second monitor -> virtual UPS publication -> upsmon
                                       `-> raw telemetry + derived history
 ```
 
-The monitor reads NUT and publishes the safety projection before queuing telemetry and history.
-Once running, persistent archive and model I/O happens in an ordered background worker, not in the
-safety polling loop. Each poll uses the last confirmed immutable model snapshot, even while a model
-update is being written. NUT communication and publication to the default `/run` tmpfs (including
-the safety latch) remain in the polling thread; they are not covered by the persistent-I/O
-isolation. The monitor does not invoke host shutdown; the guarded quick self-test is the only
-automatic NUT command, and `upsmon` owns host shutdown. A publication failure invalidates stale
-output and stops the daemon.
+The monitor reads NUT and publishes the safety projection before passing each observation to the
+RAM repository. Its episode tracker selects evidence in four phases: QUIET, DISCHARGE, RECHARGE,
+and POST_FULL. See [EPISODE_TRANSITIONS.md](EPISODE_TRANSITIONS.md) for transitions and capture
+rules. An ordered background worker persists selected telemetry and derived history. NUT
+communication and publication to the default `/run` tmpfs (including the safety latch) remain in
+the polling thread; they are not covered by persistent-I/O isolation. The monitor does not invoke
+host shutdown; the guarded quick self-test is the only automatic NUT command, and `upsmon` owns
+host shutdown. A publication failure invalidates stale output and stops the daemon.
 
-Startup still synchronously loads and validates the model and reads the archive to recover prior
-state; isolating running polls does not make startup independent of storage. Archive recovery errors
-are logged and retried rather than necessarily preventing startup.
+Startup synchronously opens and strictly validates the model; a missing or invalid model prevents
+startup. Archive loading and recovery run in the worker, so they do not delay the first safety
+publication or watchdog notification. New observations continue to enter RAM while the archive
+loads, then are replayed in order against the recovered episode state. Learning and self-test
+decisions wait for recovery and replay. Archive errors are reported and retried. A recovered
+charging baseline is reused only when it joins the live charge without an observation gap.
+
+Each poll uses the last confirmed immutable model snapshot while the worker performs model updates.
+Self-test attempts are recorded before dispatch, and the decision is rechecked against current
+observations before the command runs; delayed work must not dispatch a stale test.
 
 The worker's in-memory queue holds at most 3,600 jobs, not guaranteed durable samples. If it fills,
 new samples are skipped, the storage error is reported, and learning is disabled for the rest of
-the process. A worker job failure also disables learning. An abrupt process or host stop can lose
-queued data. On orderly stop the worker is given up to five seconds to drain; if it is still busy,
-model ownership remains with that worker until it finishes, but process exit can still lose the
-remaining backlog. These limits protect safety polling, not archival completeness.
+the process. A storage or feedback failure temporarily suspends learning while recovery is retried.
+An abrupt process or host stop can lose queued data and other not-yet-persisted RAM evidence. On
+orderly stop the worker is given up to five seconds to drain; if it is still busy, model ownership
+remains with that worker until it finishes, but process exit can still lose the remaining backlog.
+These limits protect safety polling, not archival completeness.
 
 The systemd watchdog remains active during a bounded grace after a successful
 publication while the monitor loop is responsive. It stops refreshing once that

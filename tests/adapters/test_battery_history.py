@@ -8,6 +8,7 @@ import pytest
 
 from src.adapters.battery_history import BatteryHistory, canonical_timestamp, summarize_episode
 from src.adapters.telemetry_jsonl import TelemetryJsonlWriter
+from src.application.episode_tracker import EpisodeTracker
 from src.domain.values import BlackoutKind, PhysicalObservation
 
 
@@ -203,15 +204,23 @@ def test_episode_summary_uses_explicit_writer_provenance() -> None:
     assert summary["kind"] == "self_test"
 
 
+def _write(writer, tracker, observation, kind):
+    update = tracker.observe(observation, kind)
+    writer.persist_rows(update)
+    writer.persist_summary(update)
+    return bool(update.rows)
+
+
 def test_writer_emits_one_summary_for_natural_and_cal_episodes(tmp_path: Path) -> None:
     writer = TelemetryJsonlWriter(tmp_path)
-    writer.write(_observation("OB DISCHRG", 100.0, 0), BlackoutKind.BLACKOUT_REAL)
-    writer.write(_observation("OB DISCHRG LB", 40.0, 10), BlackoutKind.BLACKOUT_REAL)
-    writer.write(_observation("OL CHRG", 80.0, 20), BlackoutKind.ONLINE)
-    writer.write(_observation("OL", 100.0, 30), BlackoutKind.ONLINE)
-    writer.write(_observation("OL", 100.0, 31), BlackoutKind.ONLINE)
-    writer.write(_observation("CAL DISCHRG", 90.0, 40), BlackoutKind.BLACKOUT_TEST)
-    writer.write(_observation("OL CHRG", 100.0, 50), BlackoutKind.ONLINE)
+    tracker = EpisodeTracker()
+    _write(writer, tracker, _observation("OB DISCHRG", 100.0, 0), BlackoutKind.BLACKOUT_REAL)
+    _write(writer, tracker, _observation("OB DISCHRG LB", 40.0, 10), BlackoutKind.BLACKOUT_REAL)
+    _write(writer, tracker, _observation("OL CHRG", 80.0, 20), BlackoutKind.ONLINE)
+    _write(writer, tracker, _observation("OL", 100.0, 30), BlackoutKind.ONLINE)
+    _write(writer, tracker, _observation("OL", 100.0, 31), BlackoutKind.ONLINE)
+    _write(writer, tracker, _observation("CAL DISCHRG", 90.0, 40), BlackoutKind.BLACKOUT_TEST)
+    _write(writer, tracker, _observation("OL CHRG", 100.0, 50), BlackoutKind.ONLINE)
 
     rows = _rows(tmp_path / "history.jsonl")
     history_lines = (tmp_path / "history.jsonl").read_text().splitlines()
@@ -293,6 +302,7 @@ def test_history_records_typed_voltage_response_and_comparable_delta(tmp_path: P
 
 def test_writer_preserves_response_metrics_with_default_online_context(tmp_path: Path) -> None:
     writer = TelemetryJsonlWriter(tmp_path)
+    tracker = EpisodeTracker()
 
     def observation(
         offset: int,
@@ -308,11 +318,19 @@ def test_writer_preserves_response_metrics_with_default_online_context(tmp_path:
         )
 
     for offset in range(11):
-        assert not writer.write(observation(offset, "OL", 100.0, 13.6, 15.0), BlackoutKind.ONLINE)
-    assert writer.write(observation(11, "OB DISCHRG", 99.0, 13.4, 15.0), BlackoutKind.BLACKOUT_REAL)
-    assert writer.write(observation(12, "OB DISCHRG", 99.0, 13.1, 15.0), BlackoutKind.BLACKOUT_REAL)
-    assert writer.write(observation(13, "OB DISCHRG", 99.0, 12.9, 15.0), BlackoutKind.BLACKOUT_REAL)
-    assert writer.write(observation(14, "OL", 100.0, 12.9, 15.0), BlackoutKind.ONLINE)
+        assert not _write(
+            writer, tracker, observation(offset, "OL", 100.0, 13.6, 15.0), BlackoutKind.ONLINE
+        )
+    assert _write(
+        writer, tracker, observation(11, "OB DISCHRG", 99.0, 13.4, 15.0), BlackoutKind.BLACKOUT_REAL
+    )
+    assert _write(
+        writer, tracker, observation(12, "OB DISCHRG", 99.0, 13.1, 15.0), BlackoutKind.BLACKOUT_REAL
+    )
+    assert _write(
+        writer, tracker, observation(13, "OB DISCHRG", 99.0, 12.9, 15.0), BlackoutKind.BLACKOUT_REAL
+    )
+    assert _write(writer, tracker, observation(14, "OL", 100.0, 12.9, 15.0), BlackoutKind.ONLINE)
 
     assert _rows(tmp_path / "history.jsonl") == [
         {
@@ -497,6 +515,58 @@ def test_history_recovers_minimal_model_receipt_exactly_once(tmp_path: Path) -> 
             "reason": "natural blackout",
         }
     ]
+
+
+def test_history_index_is_reloaded_after_ambiguous_observation_append(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "history.jsonl"
+    history = BatteryHistory(path)
+    observation = dict(
+        event_at="2026-08-22T00:00:00Z",
+        estimate=0.02,
+        evidence_at="2026-08-22T00:00:01Z",
+        uncertainty=0.001,
+        reason="stable",
+    )
+    append = history._append
+
+    def ambiguous(record):
+        append(record)
+        raise OSError("unknown commit result")
+
+    monkeypatch.setattr(history, "_append", ambiguous)
+    with pytest.raises(OSError, match="unknown commit"):
+        history.ir_observation(**observation)
+    monkeypatch.setattr(history, "_append", append)
+    assert not history.ir_observation(**observation)
+    assert len(_rows(path)) == 1
+
+
+def test_history_index_avoids_rescanning_on_successful_appends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "history.jsonl"
+    path.write_text("")
+    history = BatteryHistory(path)
+    read_text = Path.read_text
+    reads = []
+
+    def counted_read(target, *args, **kwargs):
+        if target == path:
+            reads.append(target)
+        return read_text(target, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counted_read)
+    for second in (0, 1):
+        assert history.ir_observation(
+            event_at=f"2026-08-22T00:00:0{second}Z",
+            estimate=0.02,
+            evidence_at="2026-08-22T00:00:02Z",
+            uncertainty=0.001,
+            reason="stable",
+        )
+    assert len(reads) == 1
 
 
 def test_ir_observations_are_compact_canonical_and_distinct(tmp_path: Path) -> None:

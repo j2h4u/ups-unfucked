@@ -1,15 +1,25 @@
 import threading
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 
-import src.background_storage as background_storage
 import src.monitor as monitor
+import src.runtime_repository as runtime_repository
 import src.self_test_dispatch as self_test_dispatch
 from src.adapters.telemetry_jsonl import TelemetryJsonlWriter
 from src.domain.values import BlackoutKind
+from src.monitor_config import Config
 from tests.test_runtime_cutover import _daemon, _observation
+
+
+def _wait_ready(daemon):
+    deadline = time.monotonic() + 2
+    while not daemon._repository.learning_allowed and time.monotonic() < deadline:
+        time.sleep(0.001)
+    assert daemon._repository.learning_allowed
 
 
 def test_pending_command_does_not_delay_polls_or_attribute_unconfirmed_cal(
@@ -25,14 +35,15 @@ def test_pending_command_does_not_delay_polls_or_attribute_unconfirmed_cal(
         finished.set()
 
     monkeypatch.setattr(monitor, "_run_quick_self_test", command)
-    monkeypatch.setattr(background_storage, "SHUTDOWN_DRAIN_SECONDS", 0.01)
+    monkeypatch.setattr(runtime_repository, "_DRAIN_SECONDS", 0.01)
     online = _observation("OL", 100.0, monotonic_ns=1_200_000_000_000)
     cal = _observation("CAL", 90.0, monotonic_ns=1_201_000_000_000)
     writer = TelemetryJsonlWriter(tmp_path)
-    daemon = _daemon(tmp_path, (online, cal, online), writer)
+    daemon = _daemon(tmp_path, (online, cal, online))
     daemon.start()
     daemon._first_valid_observation_monotonic_ns = 0
     try:
+        _wait_ready(daemon)
         daemon.poll_once()
         assert entered.wait(1)
         assert writer.self_test_attempts()
@@ -50,10 +61,11 @@ def test_successful_command_is_attributed_after_result(tmp_path: Path, monkeypat
     monkeypatch.setattr(monitor, "_run_quick_self_test", lambda _allowed: finished.set())
     online = _observation("OL", 100.0, monotonic_ns=1_200_000_000_000)
     cal = _observation("CAL", 90.0, monotonic_ns=1_201_000_000_000)
-    daemon = _daemon(tmp_path, (online, cal), TelemetryJsonlWriter(tmp_path))
+    daemon = _daemon(tmp_path, (online, cal))
     daemon.start()
     daemon._first_valid_observation_monotonic_ns = 0
     try:
+        _wait_ready(daemon)
         daemon.poll_once()
         assert finished.wait(1)
         # The event inside the command precedes the result queue publication.
@@ -71,7 +83,7 @@ def test_worker_start_failure_does_not_break_safety_poll(tmp_path: Path, monkeyp
 
     monkeypatch.setattr(threading.Thread, "start", fail_start)
     online = _observation("OL", 100.0, monotonic_ns=1_200_000_000_000)
-    daemon = _daemon(tmp_path, (online,), TelemetryJsonlWriter(tmp_path))
+    daemon = _daemon(tmp_path, (online,))
     daemon.start()
     daemon._first_valid_observation_monotonic_ns = 0
     try:
@@ -98,10 +110,11 @@ def test_command_is_not_dispatched_after_blocked_credentials_become_stale(
     monkeypatch.setattr(monitor.subprocess, "run", command)
     online = _observation("OL", 100.0, monotonic_ns=1_200_000_000_000)
     battery = _observation("OB DISCHRG", 90.0, monotonic_ns=1_201_000_000_000)
-    daemon = _daemon(tmp_path, (online, battery), TelemetryJsonlWriter(tmp_path))
+    daemon = _daemon(tmp_path, (online, battery))
     daemon.start()
     daemon._first_valid_observation_monotonic_ns = 0
     try:
+        _wait_ready(daemon)
         daemon.poll_once()
         assert entered.wait(1)
         if interruption == "stop":
@@ -119,30 +132,48 @@ def test_command_is_not_dispatched_after_blocked_credentials_become_stale(
         daemon.shutdown()
 
 
-def test_stale_history_scan_does_not_record_attempt(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("age, due", [(14, False), (15, True)])
+def test_cooldown_uses_in_memory_activity(tmp_path: Path, age: int, due: bool) -> None:
+    now = datetime(2026, 8, 22, tzinfo=timezone.utc)
+    record = Mock()
+    result = self_test_dispatch.record_due_self_test(
+        Config(model_dir=tmp_path), now, now - timedelta(days=age), record, lambda: True
+    )
+    assert result is due
+    assert record.call_count == int(due)
+
+
+def test_stale_observation_does_not_record_attempt(tmp_path: Path) -> None:
+    record = Mock()
+    now = datetime(2026, 8, 22, tzinfo=timezone.utc)
     entered = threading.Event()
     release = threading.Event()
+    stale = threading.Event()
 
-    def history(*_args) -> bool:
+    def allowed() -> bool:
         entered.set()
         assert release.wait(2)
-        return False
+        return not stale.is_set()
 
-    monkeypatch.setattr(self_test_dispatch, "has_recent_quick_test_or_blackout", history)
-    online = _observation("OL", 100.0, monotonic_ns=1_200_000_000_000)
-    battery = _observation("OB DISCHRG", 90.0, monotonic_ns=1_201_000_000_000)
-    writer = TelemetryJsonlWriter(tmp_path)
-    daemon = _daemon(tmp_path, (online, battery), writer)
-    daemon.start()
-    daemon._first_valid_observation_monotonic_ns = 0
+    worker = threading.Thread(
+        target=self_test_dispatch.record_due_self_test,
+        args=(Config(model_dir=tmp_path), now, None, record, allowed),
+    )
+    worker.start()
     try:
-        daemon.poll_once()
-        assert entered.wait(1)
-        daemon.poll_once()
-        release.set()
-        daemon.shutdown()
-        assert not writer.self_test_attempts()
-        assert daemon._last_self_test_check_date is None
+        assert entered.wait(2)
+        stale.set()
     finally:
         release.set()
-        daemon.shutdown()
+        worker.join(2)
+    assert not worker.is_alive()
+    record.assert_not_called()
+
+
+def test_storage_failure_prevents_attempt_dispatch(tmp_path: Path) -> None:
+    record = Mock(side_effect=OSError("storage unavailable"))
+    now = datetime(2026, 8, 22, tzinfo=timezone.utc)
+    with pytest.raises(OSError):
+        self_test_dispatch.record_due_self_test(
+            Config(model_dir=tmp_path), now, None, record, lambda: True
+        )

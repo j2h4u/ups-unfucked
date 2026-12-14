@@ -12,10 +12,9 @@ from statistics import median
 from typing import Any, NotRequired, TypedDict
 
 from src.domain.time import utc_second
-from src.domain.values import BlackoutKind
+from src.domain.values import PRE_DISCHARGE_WINDOW_SECONDS, BlackoutKind
 
 HISTORY_FILENAME = "history.jsonl"
-PRE_DISCHARGE_VOLTAGE_SLIDING_WINDOW_SECONDS = 30
 EARLY_DISCHARGE_RESPONSE_WINDOW_SECONDS = 15
 
 
@@ -60,6 +59,8 @@ class BatteryHistory:
         if path.name != HISTORY_FILENAME:
             raise ValueError(f"history must be stored as {HISTORY_FILENAME}")
         self._path = path
+        self._kind_index: set[tuple[str, str]] | None = None
+        self._episodes: list[dict[str, Any]] | None = None
 
     def recent_self_test_attempt(self, cutoff: datetime) -> bool:
         return any(_parse_timestamp(at) >= cutoff for at in self.self_test_attempts())
@@ -100,16 +101,19 @@ class BatteryHistory:
         if summary is not None:
             if self._episode_at(summary["at"]) is None:
                 self._add_sag_delta(summary)
-                self._append(summary)
+                self._append_indexed(summary)
+                assert self._episodes is not None
+                self._episodes.append(dict(summary))
 
     def _add_sag_delta(self, summary: EpisodeHistoryRecord) -> None:
         load = summary.get("load_pct")
         sag = summary.get("sag_v")
-        if load is None or sag is None or not self._path.exists():
+        if load is None or sag is None:
             return
-        for line in reversed(self._path.read_text().splitlines()):
-            previous = json.loads(line)
-            if not isinstance(previous, dict) or previous.get("kind") != summary["kind"]:
+        self._ensure_index()
+        assert self._episodes is not None
+        for previous in reversed(self._episodes):
+            if previous.get("kind") != summary["kind"]:
                 continue
             previous_load = _finite_float(previous.get("load_pct"))
             previous_sag = _finite_float(previous.get("sag_v"))
@@ -133,7 +137,7 @@ class BatteryHistory:
         event_key = canonical_timestamp(event_at)
         if self._has_kind("ir_observation", event_key):
             return False
-        self._append(
+        self._append_indexed(
             {
                 "kind": "ir_observation",
                 "event_at": event_key,
@@ -143,6 +147,8 @@ class BatteryHistory:
                 "reason": reason,
             }
         )
+        assert self._kind_index is not None
+        self._kind_index.add(("ir_observation", event_key))
         return True
 
     def ir_observations(self) -> list[dict[str, Any]]:
@@ -178,7 +184,9 @@ class BatteryHistory:
         record = _canonical_receipt(receipt)
         if self._has_kind("model_update", record["event_at"]):
             return False
-        self._append(record)
+        self._append_indexed(record)
+        assert self._kind_index is not None
+        self._kind_index.add(("model_update", record["event_at"]))
         return True
 
     def event_kinds(self) -> dict[str, str]:
@@ -203,23 +211,40 @@ class BatteryHistory:
         return result
 
     def _has_kind(self, kind: str, event_at: str) -> bool:
-        if not self._path.exists():
-            return False
-        for line in self._path.read_text().splitlines():
-            record = json.loads(line)
-            if isinstance(record, dict) and record.get("kind") == kind:
-                value = record.get("event_at", record.get("at"))
-                if isinstance(value, str) and canonical_timestamp(value) == event_at:
-                    return True
-        return False
+        self._ensure_index()
+        assert self._kind_index is not None
+        return (kind, event_at) in self._kind_index
+
+    def _append_indexed(self, record: Mapping[str, Any]) -> None:
+        try:
+            self._append(record)
+        except (OSError, ValueError):
+            self._kind_index = None
+            self._episodes = None
+            raise
+
+    def _ensure_index(self) -> None:
+        if self._kind_index is not None:
+            return
+        kinds: set[tuple[str, str]] = set()
+        episodes: list[dict[str, Any]] = []
+        if self._path.exists():
+            for line in self._path.read_text().splitlines():
+                record = json.loads(line)
+                if not isinstance(record, dict):
+                    continue
+                if record.get("kind") in {"blackout", "self_test"}:
+                    episodes.append(record)
+                elif record.get("kind") in {"ir_observation", "model_update"}:
+                    value = record.get("event_at", record.get("at"))
+                    if isinstance(value, str):
+                        kinds.add((record["kind"], canonical_timestamp(value)))
+        self._kind_index, self._episodes = kinds, episodes
 
     def _episode_at(self, event_at: str) -> str | None:
-        if not self._path.exists():
-            return None
-        for line in self._path.read_text().splitlines():
-            record = json.loads(line)
-            if not isinstance(record, dict) or record.get("kind") not in {"blackout", "self_test"}:
-                continue
+        self._ensure_index()
+        assert self._episodes is not None
+        for record in self._episodes:
             value = record.get("at")
             if isinstance(value, str) and canonical_timestamp(value) == event_at:
                 return str(record["kind"])
@@ -244,6 +269,8 @@ class BatteryHistory:
                     raise OSError("incomplete history write")
                 os.fsync(fd)
             except OSError:
+                self._kind_index = None
+                self._episodes = None
                 os.ftruncate(fd, start)
                 os.fsync(fd)
                 raise
@@ -322,7 +349,7 @@ def _response_metrics(
         for row in records[:start_index]
         if 0.0
         < (start_at - _parse_timestamp(str(row.get("at")))).total_seconds()
-        <= PRE_DISCHARGE_VOLTAGE_SLIDING_WINDOW_SECONDS
+        <= PRE_DISCHARGE_WINDOW_SECONDS
         and _finite_number(row.get("battery_v"))
     ]
     early_rows = [
