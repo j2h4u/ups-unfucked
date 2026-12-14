@@ -8,8 +8,10 @@ from datetime import UTC, datetime
 from typing import Iterable
 
 if __package__:
+    from .ups_notifications import observe
     from .ups_usb_snapshot import snapshot
 else:
+    from ups_notifications import observe
     from ups_usb_snapshot import snapshot
 
 
@@ -26,8 +28,11 @@ def emit(event: str, *, include_snapshot: bool = False) -> None:
 def watch(lines: Iterable[str]) -> None:
     unavailable = False
     for line in lines:
+        if "Safety poll recovered" in line or "Safety poll ready" in line:
+            observe("recovery")
         if "Safety poll unavailable:" in line and not unavailable:
             unavailable = True
+            observe("loss")
             emit("loss", include_snapshot=True)
         elif unavailable and ("Safety poll recovered" in line or "Safety poll ready" in line):
             unavailable = False

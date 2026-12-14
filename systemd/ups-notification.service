@@ -1,0 +1,11 @@
+[Unit]
+Description=Send UPS shutdown or subsequent boot notification
+
+[Service]
+Type=oneshot
+Environment=PYTHONPATH=/srv/dagster/sources/voicenotes-sync
+ExecStart=/usr/bin/python3 %h/repos/j2h4u/ups-battery-monitor/scripts/ups_notifications.py result
+TimeoutStartSec=20
+
+[Install]
+WantedBy=default.target
