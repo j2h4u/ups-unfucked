@@ -194,6 +194,55 @@ class VirtualUpsExporter:
             recharge_start.wall_time_utc if recharge_start is not None else None,
             recharge_start.battery_pct if recharge_start is not None else None,
         )
+        self._first_recharge_observation: PhysicalObservation | None = None
+        self._recharge_restore_allowed = True
+        self._pending_recharge_restore: tuple[PhysicalObservation, PhysicalObservation] | None = (
+            None
+        )
+
+    def restore_recharge_start(self, start: PhysicalObservation, last: PhysicalObservation) -> None:
+        """Restore an archived charge only if it joins the current charge."""
+        with self._lock:
+            if self._recharge_restore_allowed:
+                self._pending_recharge_restore = (start, last)
+                self._restore_recharge_if_contiguous()
+
+    def _restore_recharge_if_contiguous(self) -> None:
+        first = self._first_recharge_observation
+        if first is None or self._pending_recharge_restore is None:
+            return
+        start, last = self._pending_recharge_restore
+        self._pending_recharge_restore = None
+        self._recharge_restore_allowed = False
+        if first.battery_pct is None or last.battery_pct is None or start.battery_pct is None:
+            return
+        if (
+            (first.wall_time_utc.replace(microsecond=0) - last.wall_time_utc).total_seconds() == 1
+            and first.battery_pct >= last.battery_pct
+            and first.battery_pct >= start.battery_pct
+        ):
+            self._recharge_eta = RechargeEtaEstimator(start.wall_time_utc, start.battery_pct)
+
+    def _observe_recharge_for_restore(self, observation: PhysicalObservation) -> None:
+        if not self._recharge_restore_allowed:
+            return
+        status = set(observation.raw_status.split())
+        pct = observation.battery_pct
+        first = self._first_recharge_observation
+        if (
+            not {"OL", "CHRG"} <= status
+            or status.intersection({"OB", "CAL"})
+            or pct is None
+            or pct >= 100.0
+        ):
+            self._recharge_restore_allowed = False
+        elif first is not None and first.battery_pct is not None and pct < first.battery_pct:
+            self._recharge_restore_allowed = False
+        elif first is None:
+            self._first_recharge_observation = observation
+        if not self._recharge_restore_allowed:
+            self._pending_recharge_restore = None
+        self._restore_recharge_if_contiguous()
 
     def stage(self, context: PollPublicationContext) -> None:
         """Freeze the physical/model context consumed by the next publication."""
@@ -251,6 +300,8 @@ class VirtualUpsExporter:
     ) -> PublicationFreshness:
         """Apply grace then publish explicit low-battery fail-safe output."""
         with self._lock:
+            self._recharge_restore_allowed = False
+            self._pending_recharge_restore = None
             self._poll_error = _bounded_error(error)
             self._refresh_error_locked()
             if invalidate_reserve:
@@ -362,6 +413,7 @@ class VirtualUpsExporter:
         raw_status = set(observation.raw_status.split())
         charge_percent: float | int | None = calculation.charge_percent
         runtime_seconds: int | None = max(0, round(calculation.runtime_minutes * 60.0))
+        self._observe_recharge_for_restore(observation)
         recharge_eta_seconds = self._recharge_eta.estimate_seconds(observation)
         online = "OL" in raw_status and not raw_status.intersection({"OB", "CAL"})
         if online and "CHRG" in raw_status:

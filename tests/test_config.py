@@ -77,7 +77,7 @@ def test_runtime_config_defaults_are_explicit_code_owned_values() -> None:
 
 
 @pytest.mark.parametrize(
-    "constructor", ["TelemetryJsonlWriter", "VirtualUpsExporter", "NUTClient", "MonitorDaemon"]
+    "constructor", ["MemoryRepository", "VirtualUpsExporter", "NUTClient", "MonitorDaemon"]
 )
 def test_build_failure_releases_model_lock(tmp_path: Path, monkeypatch, constructor: str) -> None:
     model_path = tmp_path / "model.json"

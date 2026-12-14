@@ -10,15 +10,16 @@ import pytest
 from src.adapters.telemetry_jsonl import TelemetryJsonlWriter
 from src.monitor import MonitorDaemon, RuntimeClocks, RuntimeDependencies
 from src.monitor_config import Config
+from src.runtime_repository import RuntimeRepository
 from tests.test_runtime_cutover import _Model, _observation, _Publisher, _Telemetry
 
 
-def _block_storage(writer, monkeypatch, blocked_method, count):
+def _block_storage(monkeypatch, blocked_method, count):
     entered = threading.Event()
     release = threading.Event()
     drained = threading.Event()
-    original_blocked = getattr(writer, blocked_method)
-    original_write = writer.write
+    original_blocked = getattr(TelemetryJsonlWriter, blocked_method)
+    original_write = TelemetryJsonlWriter.persist_rows
     writes = [0]
 
     def block(*args, **kwargs):
@@ -27,19 +28,38 @@ def _block_storage(writer, monkeypatch, blocked_method, count):
         return original_blocked(*args, **kwargs)
 
     def write(*args, **kwargs):
-        result = (block if blocked_method == "write" else original_write)(*args, **kwargs)
+        result = (block if blocked_method == "persist_rows" else original_write)(*args, **kwargs)
         writes[0] += 1
         if writes[0] == count:
             drained.set()
         return result
 
-    monkeypatch.setattr(writer, "write", write)
-    if blocked_method != "write":
-        monkeypatch.setattr(writer, blocked_method, block)
+    monkeypatch.setattr(TelemetryJsonlWriter, "persist_rows", write)
+    if blocked_method != "persist_rows":
+        monkeypatch.setattr(TelemetryJsonlWriter, blocked_method, block)
     return entered, release, drained
 
 
-@pytest.mark.parametrize("blocked_method", ["write", "read_feedback_records"])
+def _daemon_with_repository(tmp_path, observations, publisher, clocks):
+    config = Config(model_dir=tmp_path)
+    model = _Model()
+    repository = RuntimeRepository(
+        config,
+        model,
+        on_error=lambda error: None,
+        clear_error=lambda: None,
+        restore_recharge=lambda start, last: None,
+    )
+    daemon = MonitorDaemon(
+        config,
+        RuntimeDependencies(_Telemetry(observations), model, publisher, repository),
+        clocks=clocks,
+    )
+    repository.set_self_test_callback(daemon._maybe_run_quick_self_test)
+    return daemon
+
+
+@pytest.mark.parametrize("blocked_method", ["persist_rows", "__init__"])
 def test_run_keeps_safety_and_watchdog_live_during_long_storage_stall(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocked_method: str
 ) -> None:
@@ -56,8 +76,7 @@ def test_run_keeps_safety_and_watchdog_live_during_long_storage_stall(
         )
         for i in range(count)
     )
-    writer = TelemetryJsonlWriter(tmp_path)
-    entered, release, drained = _block_storage(writer, monkeypatch, blocked_method, count)
+    entered, release, drained = _block_storage(monkeypatch, blocked_method, count)
 
     def sleep(seconds: float) -> None:
         now[0] += seconds
@@ -68,10 +87,11 @@ def test_run_keeps_safety_and_watchdog_live_during_long_storage_stall(
             assert resume.wait(10), "test did not resume daemon"
 
     publisher = _Publisher()
-    daemon = MonitorDaemon(
-        Config(model_dir=tmp_path),
-        RuntimeDependencies(_Telemetry(observations), _Model(), publisher, writer),
-        clocks=RuntimeClocks(lambda: now[0], sleep, notifications.append),
+    daemon = _daemon_with_repository(
+        tmp_path,
+        observations,
+        publisher,
+        RuntimeClocks(lambda: now[0], sleep, notifications.append),
     )
     errors: list[BaseException] = []
 

@@ -1,36 +1,70 @@
 import json
 from dataclasses import replace
+from threading import Event
 from unittest.mock import Mock
 
 import pytest
 
-from src.adapters.telemetry_jsonl import TelemetryJsonlWriter
-from tests.test_runtime_cutover import _daemon, _observation
+from src.monitor import MonitorDaemon, RuntimeDependencies
+from src.monitor_config import Config
+from src.runtime_repository import RuntimeRepository
+from tests.repository_wait import wait_idle
+from tests.test_runtime_cutover import _Model, _observation, _Publisher, _Telemetry
+
+
+def _fake_daemon(tmp_path, observations, repository):
+    return MonitorDaemon(
+        Config(model_dir=tmp_path),
+        RuntimeDependencies(_Telemetry(observations), _Model(), _Publisher(), repository),
+    )
+
+
+def _real_daemon(tmp_path, observations, error_event):
+    config = Config(model_dir=tmp_path)
+    model = _Model()
+    publisher = _Publisher()
+
+    def on_error(error):
+        publisher.record_channel_error("storage", error)
+        error_event.set()
+
+    repository = RuntimeRepository(
+        config, model, on_error=on_error, clear_error=lambda: None, restore_recharge=lambda *_: None
+    )
+    daemon = MonitorDaemon(
+        config, RuntimeDependencies(_Telemetry(observations), model, publisher, repository)
+    )
+    daemon.start()
+    return daemon, repository
 
 
 @pytest.mark.parametrize("status", ["OB DISCHRG", "OL"])
 def test_invalid_measurement_retains_physical_status_after_failure_handling(tmp_path, status):
     observation = replace(_observation(status, 80.0), battery_voltage_v=None)
     writer = Mock()
-    writer.take_completed_episode.return_value = None
-    daemon = _daemon(tmp_path, (observation,), writer)
+    daemon = _fake_daemon(tmp_path, (observation,), writer)
     daemon._publisher.handle_poll_failure = Mock()
     order = Mock()
     order.attach_mock(daemon._publisher.handle_poll_failure, "failure")
-    order.attach_mock(writer.write, "write")
+    order.attach_mock(writer.observe, "observe")
 
     assert daemon._run_poll_iteration() == (True, False)
-    assert [call[0] for call in order.mock_calls] == ["failure", "write"]
-    assert writer.write.call_args.args[0] == observation
+    assert [call[0] for call in order.mock_calls] == ["failure", "observe"]
+    assert writer.observe.call_args.args[0] == observation
+    assert writer.observe.call_args.args[3] is False
 
 
 def test_invalid_ob_and_ol_are_written_to_real_journal(tmp_path):
     outage = replace(_observation("OB", 80.0), battery_voltage_v=None)
     online = replace(_observation("OL", 80.0, wall_offset_sec=1), battery_voltage_v=None)
-    daemon = _daemon(tmp_path, (outage, online), TelemetryJsonlWriter(tmp_path))
-
-    assert daemon._run_poll_iteration() == (True, False)
-    assert daemon._run_poll_iteration() == (True, False)
+    daemon, repository = _real_daemon(tmp_path, (outage, online), Event())
+    try:
+        assert wait_idle(repository, 3)
+        assert daemon._run_poll_iteration() == (True, False)
+        assert daemon._run_poll_iteration() == (True, False)
+        assert wait_idle(repository, 3)
+    finally:
+        daemon.shutdown()
     rows = [json.loads(line) for line in (tmp_path / "telemetry.jsonl").read_text().splitlines()]
     assert [(row["status"], row["battery_v"]) for row in rows] == [("OB", None), ("OL", None)]
 
@@ -38,8 +72,7 @@ def test_invalid_ob_and_ol_are_written_to_real_journal(tmp_path):
 def test_sustained_raw_low_reserve_is_confirmed_after_two_seconds(tmp_path):
     low = replace(_observation("OB", 50.0), battery_voltage_v=10.8)
     writer = Mock()
-    writer.take_completed_episode.return_value = None
-    daemon = _daemon(tmp_path, (low, low, low), writer)
+    daemon = _fake_daemon(tmp_path, (low, low, low), writer)
     daemon._ema = Mock(voltage=13.3, load=20.0)
     daemon._monotonic_clock = Mock(side_effect=[0, 0, 0, 1, 1, 1, 2, 2, 2])
 
@@ -52,8 +85,7 @@ def test_raw_low_transient_does_not_latch(tmp_path):
     low = replace(_observation("OB", 50.0), battery_voltage_v=10.8)
     normal = _observation("OB", 50.0)
     writer = Mock()
-    writer.take_completed_episode.return_value = None
-    daemon = _daemon(tmp_path, (low, normal), writer)
+    daemon = _fake_daemon(tmp_path, (low, normal), writer)
     daemon._ema = Mock(voltage=13.3, load=20.0)
     daemon._monotonic_clock = Mock(return_value=0)
 
@@ -67,13 +99,12 @@ def test_latch_survives_restart_until_online(tmp_path):
     normal = _observation("OB", 50.0)
     online = _observation("OL", 80.0)
     writer = Mock()
-    writer.take_completed_episode.return_value = None
-    first = _daemon(tmp_path, (low,), writer)
+    first = _fake_daemon(tmp_path, (low,), writer)
     first._latch_path = path
     assert first.poll_once().calculation.next_latch.virtual_lb
     assert path.exists()
 
-    restarted = _daemon(tmp_path, (normal, online), writer)
+    restarted = _fake_daemon(tmp_path, (normal, online), writer)
     restarted._latch_path = path
     restarted._latch = restarted._read_latch()
     restarted._saved_latch = restarted._latch
@@ -85,8 +116,7 @@ def test_latch_survives_restart_until_online(tmp_path):
 def test_latch_write_failure_does_not_prevent_publication(tmp_path, monkeypatch):
     low = replace(_observation("OB", 50.0), battery_voltage_v=10.8)
     writer = Mock()
-    writer.take_completed_episode.return_value = None
-    daemon = _daemon(tmp_path, (low,), writer)
+    daemon = _fake_daemon(tmp_path, (low,), writer)
     daemon._latch_path = tmp_path / "ups.dev.latch"
     monkeypatch.setattr("src.latch_storage._atomic_write_text", Mock(side_effect=OSError("failed")))
 
@@ -95,22 +125,25 @@ def test_latch_write_failure_does_not_prevent_publication(tmp_path, monkeypatch)
 
 
 def test_torn_live_journal_does_not_stop_safety_poll(tmp_path):
-    writer = TelemetryJsonlWriter(tmp_path)
     path = tmp_path / "telemetry.jsonl"
-    path.write_text('{"torn":', encoding="utf-8")
-    daemon = _daemon(tmp_path, (_observation("OB", 80.0),), writer)
-
-    assert daemon._run_poll_iteration() == (True, True)
-    assert len(daemon._publisher.publications) == 1
-    assert daemon._publisher.channels[-1][0] == "storage"
+    error_event = Event()
+    daemon, repository = _real_daemon(tmp_path, (_observation("OB", 80.0),), error_event)
+    try:
+        assert wait_idle(repository, 3)
+        path.write_text('{"torn":', encoding="utf-8")
+        assert daemon._run_poll_iteration() == (True, True)
+        assert error_event.wait(3)
+        assert len(daemon._publisher.publications) == 1
+        assert daemon._publisher.channels[-1][0] == "storage"
+    finally:
+        daemon.shutdown()
     assert path.read_text(encoding="utf-8") == '{"torn":'
 
 
 def test_poll_failure_breaks_raw_low_confirmation(tmp_path):
     low = replace(_observation("OB", 50.0), battery_voltage_v=10.8)
     writer = Mock()
-    writer.take_completed_episode.return_value = None
-    daemon = _daemon(tmp_path, (), writer)
+    daemon = _fake_daemon(tmp_path, (), writer)
     daemon._telemetry.read = Mock(side_effect=[low, TimeoutError("lost"), low])
     daemon._ema = Mock(voltage=13.3, load=20.0)
     daemon._monotonic_clock = Mock(return_value=0)

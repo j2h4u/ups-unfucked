@@ -1,9 +1,61 @@
 """Replay and provenance helpers for battery model feedback."""
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 
+from src.domain.model_feedback import (
+    IRObservation,
+    ModelFeedbackProposal,
+    extract_ir_observation,
+    propose_ir_cohort_feedback,
+)
 from src.domain.time import utc_second
+from src.domain.values import FrozenModelSnapshot
+
+# Covers the 10-second command timeout and two seconds of polling margin.
+QUICK_SELF_TEST_ATTRIBUTION_WINDOW_S = 12.0
+
+
+@dataclass(frozen=True, slots=True)
+class FeedbackPlan:
+    event_at: str
+    observation: IRObservation | None
+    proposal: ModelFeedbackProposal | None
+
+
+@dataclass(frozen=True, slots=True)
+class FeedbackEvidence:
+    event_kinds: Mapping[str, str]
+    attempts: Sequence[str]
+    records: Sequence[Mapping[str, object]]
+    observations: Sequence[Mapping[str, object]]
+
+
+def plan_ir_feedback(
+    episode: Sequence[Mapping[str, object]],
+    evidence: FeedbackEvidence,
+    snapshot: FrozenModelSnapshot,
+    attribution_window_s: float,
+) -> FeedbackPlan | None:
+    """Plan feedback from the current in-memory evidence, without effects."""
+    raw_event_at = event_start(episode)
+    if raw_event_at is None:
+        return None
+    event_at = utc_second(raw_event_at)
+    if ambiguous_attempt(event_at, evidence.attempts, evidence.records, attribution_window_s):
+        return None
+    kind = evidence.event_kinds.get(event_at)
+    if kind in {"self_test", "model_update"}:
+        return None
+    observation = None
+    if kind != "ir_observation":
+        observation = extract_ir_observation(episode, event_at=event_at)
+        if observation is None:
+            return None
+    eligible = [item for item in evidence.observations if str(item["event_at"]) <= event_at]
+    proposal = propose_ir_cohort_feedback(eligible, observation, snapshot)
+    return FeedbackPlan(event_at, observation, proposal)
 
 
 def closed_episodes(
