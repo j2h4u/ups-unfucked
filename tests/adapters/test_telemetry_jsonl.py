@@ -2,6 +2,7 @@ import json
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -241,7 +242,50 @@ def test_summary_failure_retries_without_duplicate_raw_rows(
     writer.write(_observation("OL", 100.0, offset_sec=1), BlackoutKind.ONLINE)
     assert writer.take_completed_episode() is None
     monkeypatch.setattr(writer._history, "episode", real_episode)
+    writer._retry_after = 0
     writer.write(_observation("OL", 100.0, offset_sec=2), BlackoutKind.ONLINE)
+    assert writer.take_completed_episode() is not None
+    assert len(_lines(tmp_path)) == 2
+
+
+def test_pending_summary_retries_on_schedule_without_blocking_samples(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [100.0]
+    monkeypatch.setattr(telemetry_jsonl, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    writer = TelemetryJsonlWriter(tmp_path)
+    original = writer._history.episode
+    calls = []
+
+    def fail(*args, **kwargs):
+        calls.append(1)
+        raise OSError("temporary")
+
+    monkeypatch.setattr(writer._history, "episode", fail)
+    writer.write(_observation("OB", 90.0), BlackoutKind.BLACKOUT_REAL)
+    writer.write(_observation("OL", 99.0, offset_sec=1), BlackoutKind.ONLINE)
+    for offset in range(2, 8):
+        writer.write(_observation("OL CHRG", 99.0, offset_sec=offset), BlackoutKind.ONLINE)
+    assert len(calls) == 1
+    assert len(_lines(tmp_path)) == 8
+    monkeypatch.setattr(writer._history, "episode", original)
+    now[0] += 31
+    writer.write(_observation("OL", 100.0, offset_sec=8), BlackoutKind.ONLINE)
+    assert writer.take_completed_episode() is not None
+    assert writer.take_completed_episode() is None
+
+
+def test_repaired_unreadable_telemetry_restores_active_episode_on_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [100.0]
+    monkeypatch.setattr(telemetry_jsonl, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    path = tmp_path / "telemetry.jsonl"
+    path.write_bytes(b"invalid\n")
+    writer = TelemetryJsonlWriter(tmp_path)
+    path.write_bytes(minimal_event_file.encode(telemetry_jsonl._sample(_observation("OB", 90.0))))
+    now[0] += 31
+    writer.write(_observation("OL", 100.0, offset_sec=1), BlackoutKind.ONLINE)
     assert writer.take_completed_episode() is not None
     assert len(_lines(tmp_path)) == 2
 

@@ -15,10 +15,8 @@ from datetime import datetime, timezone
 from statistics import median
 from typing import Any, TypeGuard
 
-from src.domain.values import FrozenModelSnapshot
+from src.domain.values import MAX_IR_K, MIN_IR_K, FrozenModelSnapshot
 
-_MIN_K = 0.005
-_MAX_K = 0.040
 _MAX_STEP = 0.002
 _MIN_PROPOSAL_DECREMENT = 0.001
 _MIN_VOLTAGE_STEP = 0.20
@@ -237,7 +235,7 @@ def _load_step(event: list[RawSample]) -> tuple[float, str, float] | None:
         if delta_voltage * delta_load >= 0.0 or delta_voltage > -_MIN_VOLTAGE_STEP:
             continue
         estimate = -delta_voltage / delta_load
-        if not _MIN_K <= estimate <= _MAX_K:
+        if not MIN_IR_K <= estimate <= MAX_IR_K:
             continue
         evidence_at = transition.isoformat(timespec="seconds").replace("+00:00", "Z")
         return estimate, evidence_at, _VOLTAGE_QUANTUM_HALF_V / abs(delta_load)
@@ -308,11 +306,11 @@ def _finite_number(value: object) -> TypeGuard[int | float]:
 
 def _valid_snapshot(snapshot: FrozenModelSnapshot) -> bool:
     value = snapshot.ir_k_v_per_pp
-    return _finite_number(value) and _MIN_K <= value <= _MAX_K
+    return _finite_number(value) and MIN_IR_K <= value <= MAX_IR_K
 
 
 def _valid_estimate(value: object) -> bool:
-    return _finite_number(value) and _MIN_K <= value <= _MAX_K
+    return _finite_number(value) and MIN_IR_K <= value <= MAX_IR_K
 
 
 def _valid_uncertainty(value: object) -> bool:

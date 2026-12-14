@@ -4,6 +4,8 @@ import shlex
 import subprocess
 from pathlib import Path
 
+import pytest
+
 INSTALL = Path(__file__).parents[1] / "scripts" / "install.sh"
 
 
@@ -98,6 +100,77 @@ def test_install_dry_run_does_not_create_or_modify_state(tmp_path):
 
     assert result.returncode == 0
     assert "Would ensure private state directory" in result.stdout
+
+
+def _transaction_boundary_command(home: Path, events: Path) -> str:
+    source = INSTALL.read_text()
+    start = source.index("\nsnapshot_runtime_state\n", source.index("\nrender_staged_units\n"))
+    end = source.index("\n# === SERVICE FILE INSTALLATION ===", start)
+    caller = source[start:end]
+    return f"""
+set -euo pipefail
+DRY_RUN=no
+TRANSACTION_ROOT=''
+TRANSACTION_ACTIVE=no
+INSTALL_HOME={shlex.quote(str(home))}
+RUN_USER=$(id -un)
+REPO_ROOT={shlex.quote(str(INSTALL.parents[1]))}
+EVENT_LOG={shlex.quote(str(events))}
+log_error() {{ echo "$*" >&2; }}
+log_info() {{ :; }}
+log_ok() {{ :; }}
+run_cmd() {{ "$@"; }}
+timeout() {{ shift; "$@"; }}
+systemctl() {{
+    printf '%s\\n' "$*" >> "$EVENT_LOG"
+    case "$1" in
+        is-active) return 0 ;;
+        stop) return 1 ;;
+        *) return 1 ;;
+    esac
+}}
+{_transaction_helpers()}
+rollback_transaction() {{ printf 'rollback\\n' >> "$EVENT_LOG"; }}
+snapshot_runtime_state() {{ :; }}
+trap finish_transaction EXIT
+{_private_state_helper()}
+{caller}
+"""
+
+
+def test_preflight_refusal_does_not_touch_services_or_trigger_rollback(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".local").mkdir()
+    (home / ".local" / "state").symlink_to(tmp_path)
+    events = tmp_path / "events"
+    result = subprocess.run(
+        ["bash", "-c", _transaction_boundary_command(home, events)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "Refusing symlink" in result.stderr
+    assert not events.exists()
+
+
+def test_failure_after_service_stop_attempt_triggers_rollback(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    events = tmp_path / "events"
+    result = subprocess.run(
+        ["bash", "-c", _transaction_boundary_command(home, events)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert events.read_text().splitlines() == [
+        "is-active --quiet ups-battery-monitor",
+        "stop ups-battery-monitor",
+        "rollback",
+    ]
 
 
 def test_install_ensures_private_state_and_repairs_modes(tmp_path):
@@ -545,6 +618,47 @@ sleep() {{ :; }}
     assert result.returncode == 0, result.stderr
     assert "[cyberpower-virtual]" in nut.read_text().splitlines()
     assert "MONITOR cyberpower-virtual@localhost 1 x y primary" in upsmon.read_text().splitlines()
+
+
+@pytest.mark.parametrize(
+    ("route", "active", "preflight_ok", "final_ok"),
+    [
+        ("MONITOR cyberpower-virtual@localhost 1 x y primary\n", False, False, False),
+        ("MONITOR cyberpower-virtual@localhost 1 x y primary\n", True, True, True),
+        ("MONITOR cyberpower@localhost 1 x y primary\n", True, True, False),
+        (
+            "MONITOR cyberpower@localhost 1 x y primary\nMONITOR cyberpower-virtual@localhost 1 x y primary\n",
+            True,
+            False,
+            False,
+        ),
+        ("# MONITOR cyberpower-virtual@localhost 1 x y primary\n", True, False, False),
+        ("MONITOR cyberpower-virtual@localhost 1 x y primary\n" * 2, True, False, False),
+    ],
+)
+def test_consumer_activity_and_route_checked_before_and_after_install(
+    tmp_path, route, active, preflight_ok, final_ok
+):
+    source = INSTALL.read_text()
+    config = tmp_path / "upsmon.conf"
+    config.write_text(route)
+    sections = (
+        ("# Refuse an inactive consumer", "# === STAGED UNIT", preflight_ok),
+        ("# Verify the consumer still runs", "# Enable only after", final_ok),
+    )
+    for start_marker, end_marker, expected in sections:
+        section = source[source.index(start_marker) : source.index(end_marker)]
+        command = f"""
+UPSMON_CONF={shlex.quote(str(config))}
+log_error() {{ echo "$*" >&2; }}
+systemctl() {{ return {0 if active else 1}; }}
+{section}
+"""
+        result = subprocess.run(
+            ["bash", "-c", command], capture_output=True, text=True, check=False
+        )
+        assert (result.returncode == 0) == expected, result.stderr
+    assert config.read_text() == route
 
 
 def test_timed_out_start_requests_stop_before_rollback(tmp_path):

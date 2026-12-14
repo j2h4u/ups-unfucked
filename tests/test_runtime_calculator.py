@@ -66,6 +66,13 @@ class TestRuntimeEdgeCases:
         assert half > 0
         assert half < full
 
+    def test_tiny_positive_load_uses_zero_load_fallback(self):
+        for load in (1e-200, 1e-260, 5e-324):
+            assert runtime_minutes(soc=1.0, load_percent=load) == 1440.0
+
+    def test_low_soc_is_applied_before_runtime_cap(self):
+        assert 0 < runtime_minutes(soc=0.001, load_percent=1.0) < 1440.0
+
     def test_no_negative_values(self):
         """Runtime never returns negative."""
         for soc in [0.0, 0.5, 1.0]:

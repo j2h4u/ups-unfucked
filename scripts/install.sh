@@ -204,6 +204,16 @@ if [[ ! -f "$VIRTUAL_DRIVER_SRC" ]]; then
     exit 1
 fi
 
+# Refuse an inactive consumer or ambiguous route before changing any files or services.
+if ! systemctl is-active --quiet nut-monitor; then
+    log_error "nut-monitor is not active; restore it before installing"
+    exit 1
+fi
+if ! awk '$1 == "MONITOR" && ($2 == "cyberpower@localhost" || $2 == "cyberpower-virtual@localhost") { count++ } END { exit count != 1 }' "$UPSMON_CONF"; then
+    log_error "Expected exactly one active cyberpower MONITOR entry in $UPSMON_CONF"
+    exit 1
+fi
+
 # === STAGED UNIT AND CONFIG TRANSACTION ===
 
 assert_restore_target_safe() {
@@ -607,6 +617,9 @@ ensure_private_state() {
         log_error "Both legacy and target telemetry state exist"
         exit 1
     fi
+    if [[ "$DRY_RUN" != "yes" ]]; then
+        TRANSACTION_ACTIVE="yes"
+    fi
     # Stop an existing writer before changing any shared private state. The
     # final service restart below starts it again after installation completes.
     if systemctl is-active --quiet ups-battery-monitor 2>/dev/null; then
@@ -754,7 +767,6 @@ if [[ ! -e "$MONITOR_WANTS_DIR" ]]; then
 fi
 render_staged_units
 snapshot_runtime_state
-TRANSACTION_ACTIVE="yes"
 
 ensure_private_state
 
@@ -922,6 +934,16 @@ else
     log_error "Daemon not running"
     log_error "Daemon logs:"
     journalctl -u ups-battery-monitor -n 20 --no-pager >&2
+    exit 1
+fi
+
+# Verify the consumer still runs and the intended route is unambiguous.
+if ! systemctl is-active --quiet nut-monitor; then
+    log_error "nut-monitor is not active after installation"
+    exit 1
+fi
+if ! awk '$1 == "MONITOR" && $2 == "cyberpower-virtual@localhost" { virtual++ } $1 == "MONITOR" && $2 == "cyberpower@localhost" { physical++ } END { exit !(virtual == 1 && physical == 0) }' "$UPSMON_CONF"; then
+    log_error "upsmon does not have exactly one active virtual cyberpower MONITOR entry"
     exit 1
 fi
 

@@ -14,14 +14,17 @@ compact and honest.
   raw physical samples for blackouts, tests, and recharge. Samples include up to 120 seconds of
   pre-event and post-event context where available; missing values stay missing.
 - `history.jsonl` keeps compact event aggregates, and `scripts/blackout-history.py` prints
-  recorded natural blackouts without requiring an operator to scan raw samples. History is derived
-  from the raw telemetry and is not the evidence source.
+  recorded blackouts and unclassified discharges without requiring an operator to scan raw samples;
+  it does not infer outage origin. History is derived from the raw telemetry and is not the evidence
+  source.
 - Runtime JSON contracts are typed and documented beside their codecs in
   `minimal_event_file.py`, `battery_history.py`, and `model_state_schema.py`; decoding validates
   untrusted file contents before the daemon uses them.
 - An eligible closed natural blackout may produce one compact, durable load-step IR observation.
   Three consistent observations can produce one bounded automatic IR update; every observation and
-  applied change, its size, source event, and reason are appended to `history.jsonl`.
+  applied change, its size, source event, and reason are appended to `history.jsonl`. The supported
+  IR compensation range is 0.005–0.040 V/percentage point; model files outside it are rejected on
+  load, not recalibrated live.
 - After a 14-day quiet period, once the UPS is fully charged and online, the daemon records a
   durable self-test attempt before sending the NUT command. Failed or uncertain attempts also
   count toward the cooldown; an attempt is not proof that discharge occurred. Captured samples are
@@ -127,6 +130,8 @@ bash ~/scripts/motd/51-ups-health.sh
 
 The installer is the single supported installation path. It installs and verifies the systemd and
 NUT integration, then enables the monitor. Keep NUT bound to localhost for this single-host setup.
+It requires `nut-monitor` to be active and exactly one unambiguous physical-or-virtual CyberPower
+`MONITOR` route in the upsmon configuration.
 
 Persistent state lives in `~/.local/state/ups-battery-monitor/`:
 

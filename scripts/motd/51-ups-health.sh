@@ -12,7 +12,6 @@ if [[ -f "$SCRIPT_DIR/colors.sh" ]]; then
     source "$SCRIPT_DIR/colors.sh"
 else
     # Fallback color definitions
-    RED='\033[0;31m'
     YELLOW='\033[1;33m'
     GREEN='\033[0;32m'
     DIM='\033[2m'
@@ -30,10 +29,18 @@ ups_data=$(upsc "$UPS_NUT_ADDRESS" 2>/dev/null) || exit 0
 # Parse live fields from NUT
 ups_status=$(echo "$ups_data" | grep "^ups.status:" | cut -d' ' -f2-)
 raw_status=$(echo "$ups_data" | grep "^ups.raw.status:" | cut -d' ' -f2-)
+freshness=$(echo "$ups_data" | grep "^ups.safety.freshness:" | cut -d' ' -f2-)
+event_class=$(echo "$ups_data" | grep "^ups.safety.event_class:" | cut -d' ' -f2-)
+lb_source=$(echo "$ups_data" | grep "^ups.safety.lb_source:" | cut -d' ' -f2-)
 charge=$(echo "$ups_data" | grep "^battery.charge:" | cut -d' ' -f2 | cut -d'.' -f1)
 runtime=$(echo "$ups_data" | grep "^battery.runtime:" | cut -d' ' -f2)
 recharge_runtime=$(echo "$ups_data" | grep "^battery.recharge.runtime:" | cut -d' ' -f2)
 load=$(echo "$ups_data" | grep "^ups.load:" | cut -d' ' -f2 | cut -d'.' -f1)
+
+if [[ "$freshness" == 'stale_failed' || "$event_class" == 'unknown' || "$lb_source" == 'telemetry_loss' ]]; then
+    printf '%b\n' "  ${DIM}?${NC} UPS: unavailable (telemetry lost)"
+    exit 0
+fi
 
 # Format runtime: convert seconds to minutes/hours
 if [[ -n "$runtime" && "$runtime" -gt 0 ]] 2>/dev/null; then
@@ -61,11 +68,11 @@ if [[ -n "$recharge_runtime" && "$recharge_runtime" -gt 0 ]] 2>/dev/null; then
 fi
 
 # Status icon and color
-if [[ "$ups_status" == *"OB"* ]]; then
+if [[ "$ups_status" =~ (^|[[:space:]])OB($|[[:space:]]) ]]; then
     st_color="$YELLOW"
     st_label="On Battery"
     icon="⚡"
-elif [[ "$ups_status" == *"OL"* ]]; then
+elif [[ "$ups_status" =~ (^|[[:space:]])OL($|[[:space:]]) ]]; then
     st_color="$GREEN"
     st_label="Online"
     icon="✓"
@@ -77,7 +84,11 @@ fi
 
 # Runtime while charging is not physically meaningful, so show the charging
 # ETA in its place once enough real slope has accumulated.
-if [[ "$raw_status" == *"CHRG"* ]]; then
+if [[ "$ups_status" =~ (^|[[:space:]])OL($|[[:space:]]) &&
+      ! "$ups_status" =~ (^|[[:space:]])OB($|[[:space:]]) &&
+      "$raw_status" =~ (^|[[:space:]])OL($|[[:space:]]) &&
+      "$raw_status" =~ (^|[[:space:]])CHRG($|[[:space:]]) &&
+      ! "$raw_status" =~ (^|[[:space:]])(OB|CAL|DISCHRG)($|[[:space:]]) ]]; then
     charge_detail="charging"
     if [[ -n "${charge_time_fmt:-}" ]]; then
         charge_detail="full in ${charge_time_fmt}"

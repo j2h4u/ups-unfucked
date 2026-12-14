@@ -1,5 +1,6 @@
 """Canonical Peukert runtime prediction with the safety zero-load cap."""
 
+import math
 from dataclasses import dataclass
 
 from src.battery_math.constants import NOMINAL_POWER_WATTS, RATED_CAPACITY_AH
@@ -18,33 +19,28 @@ class PeukertParameters:
 DEFAULT_PEUKERT_PARAMETERS = PeukertParameters()
 
 
-def peukert_runtime_hours(
-    load_percent: float,
-    capacity_ah: float = RATED_CAPACITY_AH,
-    peukert_exponent: float = 1.2,
-    nominal_voltage: float = 12.0,
-    nominal_power_watts: float = NOMINAL_POWER_WATTS,
-) -> float:
-    """Pure function: Peukert runtime calculation. No I/O, no time.time().
-
-    Args:
-        load_percent: Load [0, 100]%
-        capacity_ah: Battery capacity (Ah)
-        peukert_exponent: Exponent n [1.0, 1.4]; default 1.2 for VRLA
-        nominal_voltage: Battery nominal voltage (V)
-        nominal_power_watts: UPS nominal power output (W)
-
-    Returns:
-        Runtime in hours at SoC=1.0
-        Returns the canonical 24-hour safety cap for zero/negative load.
-    """
+def _runtime_hours(load_percent: float, soc: float, parameters: PeukertParameters) -> float:
     if load_percent <= 0:
         return 24.0
+    if soc <= 0:
+        return 0.0
 
-    I_rated = capacity_ah / 20.0
-    I_actual = load_percent / 100.0 * nominal_power_watts / nominal_voltage
-    T_rated = capacity_ah / I_rated
-    return T_rated * (I_rated / I_actual) ** peukert_exponent
+    I_rated = parameters.capacity_ah / 20.0
+    T_rated = parameters.capacity_ah / I_rated
+    log_current = (
+        math.log(load_percent)
+        - math.log(100.0)
+        + math.log(parameters.nominal_power_watts)
+        - math.log(parameters.nominal_voltage)
+    )
+    log_hours = (
+        math.log(T_rated)
+        + math.log(soc)
+        + parameters.peukert_exponent * (math.log(I_rated) - log_current)
+    )
+    if log_hours >= math.log(24.0):
+        return 24.0
+    return math.exp(log_hours)
 
 
 def runtime_minutes(
@@ -69,13 +65,6 @@ def runtime_minutes(
     if load_percent <= 0:
         return 24.0 * 60.0
 
-    T_hours = peukert_runtime_hours(
-        load_percent,
-        parameters.capacity_ah,
-        parameters.peukert_exponent,
-        parameters.nominal_voltage,
-        parameters.nominal_power_watts,
-    )
-    T_hours *= soc
+    T_hours = _runtime_hours(load_percent, soc, parameters)
 
     return max(0.0, T_hours * 60)

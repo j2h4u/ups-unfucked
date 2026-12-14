@@ -39,10 +39,13 @@ remain `null`.
 self-test command attempts written before dispatch. An attempt is not proof of discharge. A
 14-day cooldown applies to recorded attempts as well as completed tests and blackouts. Attempt
 records are not derivable from raw telemetry and must be retained as authoritative history.
-`scripts/blackout-history.py` reads raw telemetry and history, reporting ambiguous discharge
-without calling it a natural blackout. `model.json` is validated model state; none of these
-derived values are proof of capacity, SoH, temperature, or battery current. Raw telemetry loss is
-irrecoverable evidence loss; never reconstruct it from summaries or fill missing values by guess.
+`scripts/blackout-history.py` reports recorded blackouts and unclassified discharges from raw
+telemetry and history; it does not infer outage origin. Archive restore errors are retried after
+30 seconds, independently of the safety wait after telemetry loss. `model.json` is validated model
+state; its supported IR compensation range is 0.005–0.040 V/percentage point, and values outside
+that range are rejected on load rather than recalibrated live. None of these derived values are
+proof of capacity, SoH, temperature, or battery current. Raw telemetry loss is irrecoverable
+evidence loss; never reconstruct it from summaries or fill missing values by guess.
 
 Virtual low-battery has distinct causes: the configured shutdown threshold is model-derived, while
 the two-minute hard floor is a safety bound. On polling loss, known-full online or credible battery

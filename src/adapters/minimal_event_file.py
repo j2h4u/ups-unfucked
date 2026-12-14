@@ -154,9 +154,14 @@ def recover_tail(path: Path) -> None:
     """Preserve an incomplete final record before restoring line boundaries."""
     if not path.exists():
         return
+    with path.open("rb") as stream:
+        stream.seek(0, os.SEEK_END)
+        if not stream.tell():
+            return
+        stream.seek(-1, os.SEEK_END)
+        if stream.read(1) == b"\n":
+            return
     data = path.read_bytes()
-    if not data or data.endswith(b"\n"):
-        return
     start = data.rfind(b"\n") + 1
     tail = data[start:]
     try:

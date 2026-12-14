@@ -3,11 +3,13 @@ import logging
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
 import pytest
 
+import src.adapters.telemetry_jsonl as telemetry_jsonl
 import src.monitor as monitor
 from src.adapters.minimal_event_file import sample
 from src.adapters.telemetry_jsonl import TelemetryJsonlWriter
@@ -306,7 +308,7 @@ def test_failed_feedback_replays_durable_episode_on_next_poll(tmp_path: Path, mo
     daemon._feedback_replayed = True
     calls = []
 
-    def apply(episodes):
+    def apply(episodes, *_records):
         calls.append(episodes)
         if len(calls) == 1:
             raise OSError("temporary feedback failure")
@@ -314,9 +316,61 @@ def test_failed_feedback_replays_durable_episode_on_next_poll(tmp_path: Path, mo
     monkeypatch.setattr(daemon, "_apply_feedback", apply)
     daemon._run_model_feedback(_closed_episode())
     assert not daemon._feedback_replayed
+    daemon._feedback_retry_after = 0
     daemon._run_model_feedback(None)
     assert daemon._feedback_replayed
     assert len(calls) == 2
+
+
+def test_corrupt_history_is_not_rescanned_each_poll_and_recovers(tmp_path, monkeypatch) -> None:
+    from src.adapters.minimal_event_file import append_many
+
+    append_many(tmp_path / "telemetry.jsonl", _closed_episode())
+    history = tmp_path / "history.jsonl"
+    history.write_text("broken\n")
+    now = [100.0]
+    clock = SimpleNamespace(monotonic=lambda: now[0])
+    monkeypatch.setattr(monitor, "time", clock)
+    monkeypatch.setattr(telemetry_jsonl, "time", clock)
+    reads = {"telemetry.jsonl": 0, "history.jsonl": 0}
+    read_bytes, read_text = Path.read_bytes, Path.read_text
+
+    def counted_bytes(path):
+        if path.name in reads:
+            reads[path.name] += 1
+        return read_bytes(path)
+
+    def counted_text(path, *args, **kwargs):
+        if path.name in reads:
+            reads[path.name] += 1
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_bytes", counted_bytes)
+    monkeypatch.setattr(Path, "read_text", counted_text)
+    writer = TelemetryJsonlWriter(tmp_path)
+    daemon = _daemon(tmp_path, (), writer, _Model())
+    daemon._run_model_feedback(None)
+    assert reads["telemetry.jsonl"] == 1
+    initial = reads.copy()
+    for offset in range(10):
+        writer.write(_observation("OL", 100, wall_offset_sec=offset + 2), BlackoutKind.ONLINE)
+        daemon._run_model_feedback(None)
+    assert reads == initial
+    history.write_text("")
+    now[0] += 31
+    writer.write(_observation("OL", 100, wall_offset_sec=12), BlackoutKind.ONLINE)
+    daemon._run_model_feedback(writer.take_completed_episode())
+    assert daemon._feedback_replayed
+    assert (
+        len(
+            [
+                row
+                for row in history.read_text().splitlines()
+                if json.loads(row)["kind"] == "blackout"
+            ]
+        )
+        == 1
+    )
 
 
 def test_three_consistent_observations_use_one_atomic_feedback_write(

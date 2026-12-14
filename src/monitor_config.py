@@ -45,7 +45,12 @@ class Config:
             validate_shutdown_threshold_minutes(self.shutdown_minutes)
         except ValueError as exc:
             raise ConfigError(str(exc)) from exc
-        if isinstance(self.capacity_ah, bool) or self.capacity_ah <= 0.0:
+        if (
+            isinstance(self.capacity_ah, bool)
+            or not isinstance(self.capacity_ah, (int, float))
+            or not math.isfinite(self.capacity_ah)
+            or self.capacity_ah <= 0.0
+        ):
             raise ConfigError("capacity_ah must be positive")
         if self.polling_interval != POLL_INTERVAL_SEC:
             raise ConfigError("physical polling interval is fixed at one second")

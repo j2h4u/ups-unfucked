@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import time
 from collections import deque
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
@@ -28,6 +29,15 @@ from src.adapters.minimal_event_file import read as _read
 from src.domain.values import BlackoutKind, PhysicalObservation
 
 logger = logging.getLogger(__name__)
+_RETRY_SECONDS = 30.0
+
+
+def _file_identity(path: Path) -> tuple[int, int, int] | None:
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    return stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
 class TelemetryJsonlWriter:
@@ -60,15 +70,32 @@ class TelemetryJsonlWriter:
         self._post_full_until: datetime | None = None
         self._recharge_start: PhysicalObservation | None = None
         self._reconcile_records: tuple[TelemetrySample, ...] | None = None
+        self._startup_records: tuple[TelemetrySample, ...] | None = None
+        self._startup_stat: tuple[int, int, int] | None = None
+        self._retry_after = 0.0
+        self._restore_pending = True
         try:
             recover_tail(self._path)
+            before = _file_identity(self._path)
             records = _read(self._path).records if self._path.exists() else ()
+            self._startup_stat = _file_identity(self._path)
+            self._startup_records = records if before == self._startup_stat else None
             self._restore_active_episode(records)
+            self._restore_pending = False
             self._reconcile_records = records
             self._reconcile_closed_episodes(records)
             self._reconcile_records = None
         except (EventCorruptionError, OSError, ValueError):
+            self._retry_after = time.monotonic() + _RETRY_SECONDS
             logger.exception("Cannot restore telemetry history")
+
+    def read_feedback_records(self) -> tuple[TelemetrySample, ...]:
+        """Reuse the startup snapshot only while the file is unchanged."""
+        records = self._startup_records
+        self._startup_records = None
+        if records is not None and self._startup_stat == _file_identity(self._path):
+            return records
+        return _read(self._path).records if self._path.exists() else ()
 
     def _restore_active_episode(self, records: tuple[TelemetrySample, ...]) -> None:
         if not records:
@@ -149,10 +176,12 @@ class TelemetryJsonlWriter:
 
     def write(self, observation: PhysicalObservation, physical_kind: BlackoutKind) -> bool:
         """Append one eligible sample; return whether a line was written."""
-        if self._reconcile_records is not None:
+        self._retry_restore()
+        if self._reconcile_records is not None and time.monotonic() >= self._retry_after:
             try:
                 self._reconcile_closed_episodes(self._reconcile_records)
             except (OSError, ValueError):
+                self._retry_after = time.monotonic() + _RETRY_SECONDS
                 logger.exception("Cannot recover episode summaries; will retry")
             else:
                 self._reconcile_records = None
@@ -187,6 +216,20 @@ class TelemetryJsonlWriter:
         if physical_kind == BlackoutKind.ONLINE:
             return self._write_online(observation)
         return False
+
+    def _retry_restore(self) -> None:
+        if not self._restore_pending or time.monotonic() < self._retry_after:
+            return
+        try:
+            recover_tail(self._path)
+            records = _read(self._path).records if self._path.exists() else ()
+            if not self._episode_active:
+                self._restore_active_episode(records)
+            self._reconcile_records = records
+            self._restore_pending = False
+        except (EventCorruptionError, OSError, ValueError):
+            self._retry_after = time.monotonic() + _RETRY_SECONDS
+            logger.exception("Cannot restore telemetry history; will retry")
 
     def _write_online(self, observation: PhysicalObservation) -> bool:
         if self._episode_active:
@@ -271,6 +314,8 @@ class TelemetryJsonlWriter:
         self._remember_recent_observation(observation, pending=True)
 
     def _retry_summary(self) -> None:
+        if time.monotonic() < self._retry_after:
+            return
         if not self._pending_summaries:
             self._replay_delayed_summaries()
             return
@@ -278,6 +323,7 @@ class TelemetryJsonlWriter:
         try:
             self._history.episode(records, physical_kind=kind)
         except (OSError, ValueError):
+            self._retry_after = time.monotonic() + _RETRY_SECONDS
             logger.exception("Cannot persist episode summary; will retry")
             return
         self._completed_episodes.append(tuple(records))
@@ -289,6 +335,7 @@ class TelemetryJsonlWriter:
             try:
                 self._reconcile_closed_episodes(_read(self._path).records)
             except (EventCorruptionError, OSError, ValueError):
+                self._retry_after = time.monotonic() + _RETRY_SECONDS
                 logger.exception("Cannot replay delayed summaries")
             else:
                 self._summary_replay_needed = False

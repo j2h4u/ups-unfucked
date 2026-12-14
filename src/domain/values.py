@@ -6,6 +6,9 @@ from enum import StrEnum
 
 from src.battery_math.lut import FrozenLut
 
+MIN_IR_K = 0.005
+MAX_IR_K = 0.040
+
 
 class BlackoutKind(StrEnum):
     ONLINE = "online"

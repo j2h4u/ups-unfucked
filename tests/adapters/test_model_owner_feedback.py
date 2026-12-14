@@ -1,6 +1,7 @@
 """Focused tests for the explicit model update boundary."""
 
 import inspect
+import json
 from pathlib import Path
 
 import pytest
@@ -80,6 +81,35 @@ def test_apply_feedback_rejects_invalid_candidate_without_mutation(tmp_path: Pat
         assert owner.current_snapshot() == before
         persisted, _ = schema.load_target_state(tmp_path / "model.json")
         assert persisted["physics"]["ir_compensation"]["k_volts_per_percent"] == 0.015
+    finally:
+        owner.close()
+
+
+@pytest.mark.parametrize("value", [1.0, 1e308, 0.004, 0.041])
+def test_out_of_range_model_is_rejected_without_rewriting(tmp_path: Path, value: float) -> None:
+    path = tmp_path / "model.json"
+    original = json.dumps({"physics": {"ir_compensation": {"k_volts_per_percent": value}}}).encode()
+    path.write_bytes(original)
+    with pytest.raises(schema.TargetModelStateError, match="outside supported range"):
+        ModelOwner(path)
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("value", [0.005, 0.040])
+def test_model_accepts_ir_range_endpoints(tmp_path: Path, value: float) -> None:
+    path = tmp_path / "model.json"
+    path.write_text(json.dumps({"physics": {"ir_compensation": {"k_volts_per_percent": value}}}))
+    assert ModelOwner(path).current_snapshot().ir_k_v_per_pp == value
+
+
+@pytest.mark.parametrize("value", [1.0, 1e308, 0.004, 0.041])
+def test_out_of_range_direct_feedback_does_not_change_model(tmp_path: Path, value: float) -> None:
+    owner = _owner(tmp_path)
+    try:
+        original = (tmp_path / "model.json").read_bytes()
+        with pytest.raises(schema.TargetModelStateError, match="outside supported range"):
+            owner.apply_feedback(ir_k=value)
+        assert (tmp_path / "model.json").read_bytes() == original
     finally:
         owner.close()
 
