@@ -156,15 +156,8 @@ class BatteryHistory:
             if not isinstance(record, dict):
                 raise ValueError("history record must be an object")
             if record.get("kind") == "model_update":
-                changes = record.get("changes")
-                if (
-                    isinstance(changes, Mapping)
-                    and "physics.ir_compensation.k_volts_per_percent" in changes
-                ):
-                    evidence_at = record.get("evidence_at")
-                    if not isinstance(evidence_at, str):
-                        raise ValueError("IR model update evidence timestamp is missing")
-                    cutoff = canonical_timestamp(evidence_at)
+                cutoff = _ir_update_cutoff(record)
+                if cutoff is not None:
                     last_update = max(last_update, cutoff) if last_update else cutoff
             elif record.get("kind") == "ir_observation":
                 rows.append(_canonical_observation(record))
@@ -443,6 +436,18 @@ def _finite_float(value: Any) -> float | None:
 def canonical_timestamp(value: str) -> str:
     """Return the canonical UTC event key, with exactly one-second precision."""
     return utc_second(value)
+
+
+def _ir_update_cutoff(record: Mapping[str, Any]) -> str | None:
+    changes = record.get("changes")
+    if not isinstance(changes, Mapping) or not changes:
+        raise ValueError("model update changes must be a non-empty object")
+    if "physics.ir_compensation.k_volts_per_percent" not in changes:
+        return None
+    evidence_at = record.get("evidence_at")
+    if not isinstance(evidence_at, str):
+        raise ValueError("IR model update evidence timestamp is missing")
+    return canonical_timestamp(evidence_at)
 
 
 def _parse_timestamp(value: str) -> datetime:

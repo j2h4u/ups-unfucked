@@ -108,6 +108,7 @@ def test_three_consistent_observations_use_median_and_bound_decrement() -> None:
 
     assert isinstance(proposal, ModelFeedbackProposal)
     assert proposal.to_value == pytest.approx(0.018)
+    assert proposal.evidence_at == "2026-08-24T00:00:00Z"
     assert not hasattr(proposal, "field")
 
 
