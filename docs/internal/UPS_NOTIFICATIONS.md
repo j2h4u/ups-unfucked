@@ -1,0 +1,33 @@
+# UPS notifications
+
+The optional user service uses the existing Dagster notification sender and its
+existing host-side configuration. The monitor and the shutdown decision never
+wait for network delivery. The USB watcher must already be installed.
+
+To install on the intended host, link the two notification units, install the
+USB watcher drop-in, reload the user manager and enable the path and service.
+The service runs once at user-manager startup to report an RTC shutdown from a
+previous boot; the path unit observes new RTC result files. The deployment must
+ensure the user manager remains active without an interactive login and that
+the RTC result directory is traversable and its file readable by the user.
+
+From the installed repository as the service user:
+
+```sh
+install -d "$HOME/.config/systemd/user/ups-usb-watch.service.d"
+install -m 0644 systemd/ups-usb-watch.service.d/notifications.conf \
+  "$HOME/.config/systemd/user/ups-usb-watch.service.d/notifications.conf"
+systemctl --user link "$PWD/systemd/ups-notification.service" "$PWD/systemd/ups-notification.path"
+systemctl --user daemon-reload
+systemctl --user restart ups-usb-watch.service
+systemctl --user enable --now ups-notification.path ups-notification.service
+```
+
+Enabling the service runs the result check immediately. These commands are for
+deployment, not for tests: they can send a real message if a result exists.
+
+The sender records each attempt before delivery to avoid repeated messages;
+delivery failures are logged and are not retried. If the user manager, network,
+or notification endpoint stops before the RTC result is written, the shutdown
+message can be lost. The next boot report does not claim the RTC caused boot.
+RTC timestamps are UTC as recorded in the result file.

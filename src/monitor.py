@@ -44,6 +44,7 @@ from src.ema_filter import EMAFilter
 from src.feedback import ambiguous_attempt, closed_episodes, event_start
 from src.monitor_config import Config, ConfigError, configure_logging
 from src.nut_client import NUTClient
+from src.self_test_dispatch import SelfTestDispatch, has_recent_quick_test_or_blackout
 from src.virtual_ups_exporter import (
     PollPublicationContext,
     SafetyPublicationError,
@@ -188,6 +189,7 @@ class MonitorDaemon:
         self._feedback_replayed = False
         self._feedback_retry_after = 0.0
         self._pending_self_test_until: float | None = None
+        self._self_test_dispatch = SelfTestDispatch(self._monotonic_clock)
         self._episode_kind: BlackoutKind | None = None
 
     def start(self) -> None:
@@ -205,6 +207,7 @@ class MonitorDaemon:
         started = self._monotonic_clock()
         observation = self._telemetry.read()
         snapshot = self._model.current_snapshot()
+        self._collect_self_test_result()
         physical_kind = self._classify_physical_observation(observation)
         try:
             _validate_observation(observation)
@@ -311,7 +314,7 @@ class MonitorDaemon:
         check_date = now.date()
         if (
             not self._self_test_horizon_elapsed(observation)
-            or (self._started and not self._running)
+            or self._self_test_dispatch.in_flight
             or observation.battery_pct != 100.0
             or self._last_self_test_check_date == check_date
         ):
@@ -325,14 +328,14 @@ class MonitorDaemon:
             return
         if self._started and not self._running:
             return
-        try:
-            _run_quick_self_test()
-        except (OSError, RuntimeError, subprocess.SubprocessError):
-            logger.warning("Quick UPS self-test skipped: NUT command failed")
-        else:
-            self._pending_self_test_until = (
-                self._monotonic_clock() + QUICK_SELF_TEST_ATTRIBUTION_WINDOW_S
-            )
+        self._self_test_dispatch.start(_run_quick_self_test, asynchronous=self._started)
+        if not self._started:
+            self._collect_self_test_result()
+
+    def _collect_self_test_result(self) -> None:
+        completed = self._self_test_dispatch.collect()
+        if completed is not None:
+            self._pending_self_test_until = completed + QUICK_SELF_TEST_ATTRIBUTION_WINDOW_S
 
     def _record_due_self_test(self, now: datetime) -> bool:
         if (self.config.ups_name, self.config.nut_host, self.config.nut_port) != (
@@ -342,7 +345,9 @@ class MonitorDaemon:
         ):
             return False
         if (
-            _has_recent_quick_test_or_blackout(self.config.model_dir / "telemetry.jsonl", now)
+            has_recent_quick_test_or_blackout(
+                self.config.model_dir / "telemetry.jsonl", now - QUICK_SELF_TEST_COOLDOWN
+            )
             or self._telemetry_writer.recent_self_test_attempt(now - QUICK_SELF_TEST_COOLDOWN)
             or (self._started and not self._running)
         ):
@@ -361,6 +366,7 @@ class MonitorDaemon:
         """Classify a poll and retain one causal kind for its battery episode."""
         flags = frozenset(observation.raw_status.split())
         if {"OB", "CAL"}.intersection(flags):
+            self._self_test_dispatch.attribution_allowed = False
             if "OB" in flags and (
                 observation.input_voltage_v is None or observation.input_voltage_v <= 0
             ):
@@ -445,7 +451,11 @@ class MonitorDaemon:
                     continue
                 self._telemetry_writer.record_ir_observation(observation)
                 event_kinds[event_at] = "ir_observation"
-            observations = self._telemetry_writer.ir_observations()
+            observations = [
+                item
+                for item in self._telemetry_writer.ir_observations()
+                if item["event_at"] <= event_at
+            ]
             snapshot = self._model.current_snapshot()
             proposal = propose_ir_cohort_feedback(observations, None, snapshot)
             if proposal is None:
@@ -733,24 +743,6 @@ def _utc(moment: datetime) -> datetime:
     if moment.tzinfo is None:
         return moment.replace(tzinfo=timezone.utc)
     return moment.astimezone(timezone.utc)
-
-
-def _has_recent_quick_test_or_blackout(path: Path, now: datetime) -> bool:
-    if not path.exists():
-        return False
-    records = read_telemetry(path).records
-    cutoff = now - QUICK_SELF_TEST_COOLDOWN
-    for record in records:
-        status = record["status"]
-        if not isinstance(status, str) or not {"OB", "CAL"}.intersection(status.split()):
-            continue
-        at = record["at"]
-        if not isinstance(at, str):
-            raise ValueError("telemetry timestamp is invalid")
-        timestamp = datetime.fromisoformat(at.removesuffix("Z") + "+00:00")
-        if timestamp >= cutoff:
-            return True
-    return False
 
 
 def _run_quick_self_test() -> None:

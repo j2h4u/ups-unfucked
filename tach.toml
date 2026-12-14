@@ -18,8 +18,14 @@ depends_on = [
     "src.ema_filter",
     "src.monitor_config",
     "src.nut_client",
+    "src.self_test_dispatch",
     "src.virtual_ups_exporter",
 ]
+layer = "composition"
+
+[[modules]]
+path = "src.self_test_dispatch"
+depends_on = ["src.adapters.telemetry_jsonl"]
 layer = "composition"
 
 [[modules]]

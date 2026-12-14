@@ -1,0 +1,18 @@
+[Unit]
+Description=One-shot RTC wake on UPS telemetry-loss shutdown
+After=local-fs.target
+Before=nut-monitor.service
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/ups_rtc_watch.py
+Restart=always
+RestartSec=5
+StateDirectory=ups-battery-monitor
+StateDirectoryMode=0750
+UMask=0027
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/ups-battery-monitor /sys/class/rtc/rtc0/wakealarm
+
+[Install]
+WantedBy=multi-user.target

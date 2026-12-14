@@ -1,6 +1,13 @@
 import json
 
+import pytest
+
 from scripts import ups_usb_watch
+
+
+@pytest.fixture(autouse=True)
+def no_notifications(monkeypatch):
+    monkeypatch.setattr(ups_usb_watch, "observe", lambda _event: None)
 
 
 def test_outages_capture_once_and_recover(monkeypatch, capsys):
@@ -45,3 +52,10 @@ def test_monitor_restart_ready_closes_active_loss(monkeypatch, capsys):
     )
     records = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert [record["event"] for record in records] == ["loss", "recovery", "loss"]
+
+
+def test_ready_after_watcher_restart_clears_saved_loss(monkeypatch):
+    events = []
+    monkeypatch.setattr(ups_usb_watch, "observe", events.append)
+    ups_usb_watch.watch(["Safety poll ready"])
+    assert events == ["recovery"]

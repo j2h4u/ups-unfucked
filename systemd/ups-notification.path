@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch for an UPS RTC shutdown result
+
+[Path]
+PathChanged=/var/lib/ups-battery-monitor/rtc-result.json
+Unit=ups-notification.service
+
+[Install]
+WantedBy=default.target
