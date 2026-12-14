@@ -186,6 +186,7 @@ class MonitorDaemon:
         self._last_self_test_check_date: date | None = None
         self._first_valid_observation_monotonic_ns: int | None = None
         self._feedback_replayed = False
+        self._feedback_retry_after = 0.0
         self._pending_self_test_until: float | None = None
         self._episode_kind: BlackoutKind | None = None
 
@@ -400,27 +401,33 @@ class MonitorDaemon:
             return self._telemetry_writer.take_completed_episode()
 
     def _run_model_feedback(self, completed: tuple[dict[str, object], ...] | None) -> None:
-        """Replay durable episodes; a failed replay remains eligible next poll."""
+        """Replay durable episodes and retry failures after a short delay."""
+        if time.monotonic() < self._feedback_retry_after:
+            return
         try:
             if not self._feedback_replayed:
                 self._recover_model_update()
-                path = self.config.model_dir / "telemetry.jsonl"
-                episodes = closed_episodes(read_telemetry(path).records) if path.exists() else ()
-                self._apply_feedback(episodes)
+                records = self._telemetry_writer.read_feedback_records()
+                self._apply_feedback(closed_episodes(records), records)
                 self._feedback_replayed = True
             elif completed is not None:
                 self._apply_feedback((completed,))
         except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as error:
             self._feedback_replayed = False
+            self._feedback_retry_after = time.monotonic() + 30.0
             logger.warning("Model feedback unavailable: %s", error)
 
-    def _apply_feedback(self, episodes: tuple[tuple[dict[str, object], ...], ...]) -> None:
+    def _apply_feedback(
+        self,
+        episodes: tuple[tuple[dict[str, object], ...], ...],
+        records: Sequence[Mapping[str, object]] | None = None,
+    ) -> None:
         if not episodes:
             return
         event_kinds = self._telemetry_writer.event_kinds()
         attempts = self._telemetry_writer.self_test_attempts()
         path = self.config.model_dir / "telemetry.jsonl"
-        records = read_telemetry(path).records if attempts and path.exists() else ()
+        records = records or (read_telemetry(path).records if attempts and path.exists() else ())
         for episode in episodes:
             raw_event_at = event_start(episode)
             if raw_event_at is None:
@@ -599,7 +606,6 @@ class MonitorDaemon:
         self._closed = True
         self._running = False
         shutdown_error = self._shutdown_components()
-
         # A fatal safety publication error is the actionable root cause.  Do
         # not replace it with a best-effort cleanup error from this method.
         if self._fatal_error is None and shutdown_error is not None:
@@ -652,22 +658,22 @@ def build_daemon(
         config.model_dir / "model.json",
         rated_capacity_ah=config.capacity_ah,
     )
-    telemetry_writer = TelemetryJsonlWriter(
-        config.model_dir,
-        silent_window_sec=config.ema_window_sec,
-    )
-    exporter = VirtualUpsExporter(
-        virtual_ups_path=virtual_ups_path,
-        max_publication_age_s=publication_age_s,
-        recharge_start=telemetry_writer.recharge_start(),
-    )
-    client = NUTClient(
-        host=config.nut_host,
-        port=config.nut_port,
-        timeout=config.nut_timeout,
-        ups_name=config.ups_name,
-    )
     try:
+        telemetry_writer = TelemetryJsonlWriter(
+            config.model_dir,
+            silent_window_sec=config.ema_window_sec,
+        )
+        exporter = VirtualUpsExporter(
+            virtual_ups_path=virtual_ups_path,
+            max_publication_age_s=publication_age_s,
+            recharge_start=telemetry_writer.recharge_start(),
+        )
+        client = NUTClient(
+            host=config.nut_host,
+            port=config.nut_port,
+            timeout=config.nut_timeout,
+            ups_name=config.ups_name,
+        )
         return MonitorDaemon(
             config,
             RuntimeDependencies(

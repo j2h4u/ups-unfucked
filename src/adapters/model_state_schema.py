@@ -8,6 +8,7 @@ from typing import Any, NotRequired, TypedDict, cast
 
 from src.adapters import model_state_persistence as files
 from src.domain.time import utc_second
+from src.domain.values import MAX_IR_K, MIN_IR_K
 
 DEFAULT_IR_K_V_PER_PP = 0.015
 DEFAULT_PEUKERT_EXPONENT = 1.2
@@ -164,7 +165,11 @@ def _validate_target_structure(state: Mapping[str, Any], *, source: str) -> None
 def _validate_ir_compensation(value: object, *, source: str) -> None:
     if not isinstance(value, Mapping) or frozenset(value) != {"k_volts_per_percent"}:
         raise TargetModelStateError(f"{source}.physics.ir_compensation has invalid keys")
-    _require_finite(value["k_volts_per_percent"], f"{source}.physics.ir_compensation.k")
+    k = _require_finite(value["k_volts_per_percent"], f"{source}.physics.ir_compensation.k")
+    if not MIN_IR_K <= k <= MAX_IR_K:
+        raise TargetModelStateError(
+            f"{source}.physics.ir_compensation.k is outside supported range"
+        )
 
 
 def _validate_target_physics(physics: Mapping[str, Any], *, source: str) -> None:

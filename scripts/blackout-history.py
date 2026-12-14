@@ -9,6 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from src.adapters.battery_history import canonical_timestamp
 from src.adapters.jsonl_errors import EventStoreError
 from src.adapters.minimal_event_file import read
 
@@ -64,7 +65,6 @@ def _episodes(
 ) -> tuple[tuple[str, str | None, str], ...]:
     found: list[tuple[str, str | None, str]] = []
     active: str | None = None
-    ambiguous = False
     records = read(path).records
     if not records:
         raise ValueError("telemetry journal is empty; history is unavailable")
@@ -73,16 +73,14 @@ def _episodes(
         flags = frozenset(str(value["status"]).split())
         if "OB" in flags or "CAL" in flags:
             active = active or at
-            ambiguous = ambiguous or "CAL" in flags
         elif active is not None and "OL" in flags:
-            kind = (classifications or {}).get(active, "unknown" if ambiguous else "blackout")
+            kind = (classifications or {}).get(canonical_timestamp(active), "unknown")
             if kind != "self_test":
                 if start <= _utc(active) < end:
                     found.append((active, at, kind))
             active = None
-            ambiguous = False
     if active is not None and start <= _utc(active) < end:
-        kind = (classifications or {}).get(active, "unknown" if ambiguous else "blackout")
+        kind = (classifications or {}).get(canonical_timestamp(active), "unknown")
         if kind != "self_test":
             found.append((active, None, kind))
     return tuple(found)
@@ -98,25 +96,41 @@ def _classifications(path: Path) -> dict[str, str]:
         if not isinstance(value, dict):
             raise ValueError(f"history line {line_number} is not an object")
         if value.get("kind") in {"blackout", "self_test"}:
-            result[str(value["at"])] = str(value["kind"])
+            at = value.get("at")
+            if not isinstance(at, str):
+                raise ValueError(f"history line {line_number} has an invalid timestamp")
+            try:
+                key = canonical_timestamp(at)
+            except (ValueError, OverflowError) as error:
+                raise ValueError(f"history line {line_number} has an invalid timestamp") from error
+            kind = str(value["kind"])
+            if key in result and result[key] != kind:
+                raise ValueError(f"history line {line_number} has conflicting classifications")
+            result[key] = kind
     return result
 
 
 def _render(
-    start: datetime, end: datetime, episodes: tuple[tuple[str, str | None, str], ...]
+    start: datetime,
+    end: datetime,
+    episodes: tuple[tuple[str, str | None, str], ...],
+    *,
+    history_available: bool = True,
 ) -> str:
     lines = [
         f"UTC range: [{start.isoformat(timespec='seconds').replace('+00:00', 'Z')}, "
         f"{end.isoformat(timespec='seconds').replace('+00:00', 'Z')})",
-        f"Natural blackouts: {sum(kind == 'blackout' for _, _, kind in episodes)}",
+        f"Recorded blackouts: {sum(kind == 'blackout' for _, _, kind in episodes)}",
     ]
     lines.extend(
-        f"- {loss} {'mains loss' if kind == 'blackout' else 'unclassified discharge'}; "
+        f"- {loss} {'recorded blackout' if kind == 'blackout' else 'unclassified discharge'}; "
         f"restoration: {restoration or 'not observed'}"
         for loss, restoration, kind in episodes
     )
     if not episodes:
-        lines.append("No natural blackouts in range.")
+        lines.append("No recorded blackouts or unclassified discharges in range.")
+    if not history_available:
+        lines.append("Classification history unavailable; discharge origins are unknown.")
     return "\n".join(lines)
 
 
@@ -131,12 +145,25 @@ def main(argv: list[str] | None = None) -> None:
         )
         start, end = _period(arguments)
         path = state_dir / "telemetry.jsonl"
-        history = _classifications(state_dir / "history.jsonl")
+        history_path = state_dir / "history.jsonl"
+        try:
+            history = _classifications(history_path)
+            history_available = True
+        except FileNotFoundError:
+            history = {}
+            history_available = False
         episodes = _episodes(path, start, end, history)
-    except (EventStoreError, json.JSONDecodeError, OSError, TypeError, ValueError) as error:
+    except (
+        EventStoreError,
+        json.JSONDecodeError,
+        OSError,
+        TypeError,
+        ValueError,
+        OverflowError,
+    ) as error:
         print(f"blackout-history: {error}", file=sys.stderr)
         raise SystemExit(2) from error
-    sys.stdout.write(_render(start, end, episodes) + "\n")
+    sys.stdout.write(_render(start, end, episodes, history_available=history_available) + "\n")
 
 
 if __name__ == "__main__":
