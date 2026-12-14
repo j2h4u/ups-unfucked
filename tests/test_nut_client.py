@@ -38,6 +38,22 @@ def mock_nut_socket():
 class TestNUTClientCommunication:
     """Test suite for NUT socket communication (DATA-01)."""
 
+    def test_default_connection_uses_ipv4_loopback(self, mock_nut_socket):
+        client = NUTClient()
+        client.connect()
+        mock_nut_socket.connect.assert_called_once_with(("127.0.0.1", 3493))
+        assert client.host == "localhost"
+
+    @pytest.mark.parametrize(
+        ("host", "destination"),
+        [("localhost", "127.0.0.1"), ("ups.example", "ups.example"), ("192.0.2.1", "192.0.2.1")],
+    )
+    def test_connect_preserves_configured_host_identity(self, mock_nut_socket, host, destination):
+        client = NUTClient(host=host, port=3494)
+        client.connect()
+        mock_nut_socket.connect.assert_called_once_with((destination, 3494))
+        assert client.host == host
+
     def test_continuous_polling(self, mock_nut_socket):
         """100 consecutive polls without dropped samples."""
         mock_nut_socket.recv.return_value = LIST_VAR_RESPONSE.encode()

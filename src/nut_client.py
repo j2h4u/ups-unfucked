@@ -92,7 +92,7 @@ class NUTClient:
         """Establish TCP connection to NUT upsd (called by _socket_session context manager)."""
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.settimeout(self.timeout)
-        self.sock.connect((self.host, self.port))
+        self.sock.connect(("127.0.0.1" if self.host == "localhost" else self.host, self.port))
 
     @contextmanager
     def _socket_session(self):

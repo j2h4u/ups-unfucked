@@ -2,6 +2,8 @@
 
 import inspect
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -13,6 +15,86 @@ from src.adapters.model_state_persistence import ModelStateFileError
 
 def _owner(tmp_path: Path) -> ModelOwner:
     return ModelOwner.open_runtime(tmp_path / "model.json", create_if_missing=True)
+
+
+@pytest.mark.parametrize("operation", ["write", "load"])
+def test_snapshot_does_not_wait_for_model_disk_io(tmp_path, monkeypatch, operation) -> None:
+    owner = _owner(tmp_path)
+    entered, release = threading.Event(), threading.Event()
+    target = schema.files if operation == "write" else schema
+    name = "atomic_write_model" if operation == "write" else "load_target_state"
+    original = getattr(target, name)
+
+    def blocked(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(target, name, blocked)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            update = pool.submit(owner.apply_feedback, ir_k=0.012)
+            try:
+                assert entered.wait(2)
+                read = pool.submit(owner.current_snapshot)
+                assert read.result(timeout=1).ir_k_v_per_pp == 0.015
+            finally:
+                release.set()
+            assert update.result(timeout=2)
+        assert owner.current_snapshot().ir_k_v_per_pp == 0.012
+    finally:
+        owner.close()
+
+
+def test_failed_write_does_not_publish_candidate(tmp_path, monkeypatch) -> None:
+    owner = _owner(tmp_path)
+    before = owner.current_snapshot()
+
+    def fail(*_args, **_kwargs):
+        raise OSError("write failed")
+
+    monkeypatch.setattr(schema.files, "atomic_write_model", fail)
+    try:
+        with pytest.raises(OSError, match="write failed"):
+            owner.apply_feedback(ir_k=0.012)
+        assert owner.current_snapshot() is before
+        persisted, _ = schema.load_target_state(tmp_path / "model.json")
+        assert persisted["physics"]["ir_compensation"]["k_volts_per_percent"] == 0.015
+    finally:
+        owner.close()
+
+
+def test_concurrent_feedback_writes_remain_serialized(tmp_path, monkeypatch) -> None:
+    owner = _owner(tmp_path)
+    entered, release = threading.Event(), threading.Event()
+    original = schema.files.atomic_write_model
+
+    def blocked(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(schema.files, "atomic_write_model", blocked)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(owner.apply_feedback, ir_k=0.012)
+            try:
+                assert entered.wait(2)
+                second = pool.submit(owner.apply_feedback, ir_k=0.010)
+                assert not second.done()
+            finally:
+                release.set()
+            assert first.result(timeout=2)["physics.ir_compensation.k_volts_per_percent"] == (
+                0.015,
+                0.012,
+            )
+            assert second.result(timeout=2)["physics.ir_compensation.k_volts_per_percent"] == (
+                0.012,
+                0.010,
+            )
+        assert owner.current_snapshot().ir_k_v_per_pp == 0.010
+    finally:
+        owner.close()
 
 
 def test_apply_feedback_persists_atomic_pair_and_refreshes_snapshot(

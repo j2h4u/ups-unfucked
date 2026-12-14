@@ -88,7 +88,7 @@ def test_latch_write_failure_does_not_prevent_publication(tmp_path, monkeypatch)
     writer.take_completed_episode.return_value = None
     daemon = _daemon(tmp_path, (low,), writer)
     daemon._latch_path = tmp_path / "ups.dev.latch"
-    monkeypatch.setattr("src.monitor._atomic_write_text", Mock(side_effect=OSError("failed")))
+    monkeypatch.setattr("src.latch_storage._atomic_write_text", Mock(side_effect=OSError("failed")))
 
     assert daemon.poll_once().publication.virtual_status_token == "OB DISCHRG LB"
     assert len(daemon._publisher.publications) == 1

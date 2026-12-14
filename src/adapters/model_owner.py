@@ -50,6 +50,7 @@ class ModelOwner:
         self.rated_capacity_ah = float(rated_capacity_ah)
         self._writer_lock_fd: int | None = None
         self._lock = threading.RLock()
+        self._snapshot_lock = threading.Lock()
         if self.model_path.is_symlink():
             raise schema.TargetModelStateError(f"target model path is a symlink: {self.model_path}")
         if self.model_path.exists():
@@ -75,7 +76,7 @@ class ModelOwner:
         files.release_writer_lock(fd)
 
     def current_snapshot(self) -> FrozenModelSnapshot:
-        with self._lock:
+        with self._snapshot_lock:
             return self._snapshot
 
     def apply_feedback(
@@ -123,7 +124,9 @@ class ModelOwner:
             files.atomic_write_model(self.model_path, schema.canonical_json(candidate))
             persisted, _ = schema.load_target_state(self.model_path)
             self._state = copy.deepcopy(persisted)
-            self._snapshot = self._snapshot_from_state(persisted)
+            snapshot = self._snapshot_from_state(persisted)
+            with self._snapshot_lock:
+                self._snapshot = snapshot
             return changes
 
     def last_feedback(self) -> dict[str, Any] | None:

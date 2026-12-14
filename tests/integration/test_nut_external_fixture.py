@@ -446,7 +446,9 @@ def test_sustained_driver_loss_depends_on_last_known_power_state(
         assert not nut_sandbox.shutdown_marker.exists()
 
 
-def test_exporter_loss_recovery_and_expiry_reach_upsmon(nut_sandbox: NutSandbox) -> None:
+def test_exporter_loss_recovery_and_expiry_reach_upsmon(
+    nut_sandbox: NutSandbox, request: pytest.FixtureRequest
+) -> None:
     now = [0.0]
     exporter = VirtualUpsExporter(
         virtual_ups_path=nut_sandbox.data_file,
@@ -463,6 +465,7 @@ def test_exporter_loss_recovery_and_expiry_reach_upsmon(nut_sandbox: NutSandbox)
         ),
     )
     daemon.start()
+    request.addfinalizer(daemon.shutdown)
     observation = _observation()
     snapshot = _snapshot()
     calculation = replace(
