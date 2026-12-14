@@ -52,6 +52,41 @@ The fixed NUT name, five-minute shutdown threshold, and stock 7.2 Ah rating live
 Python `Config`. This single-host service has no operator-facing configuration file; `model.json` is
 managed runtime state.
 
+## Optional USB evidence watcher
+
+The separate systemd user unit `systemd/ups-usb-watch.service` listens for
+failed safety-poll messages from `ups-battery-monitor.service` and records the
+first successful recovery, including recovery after a monitor restart. It
+captures metadata for matching `0764:0501` USB nodes and the NUT driver process
+identity; it does not include raw driver/libusb errors, access the UPS through
+NUT, change the driver, or attempt automatic USB repair. The user running the
+unit must be able to read the monitor journal with
+`journalctl -u ups-battery-monitor.service`.
+
+Enable it with:
+
+```bash
+systemctl --user enable --now "$HOME/repos/j2h4u/ups-battery-monitor/systemd/ups-usb-watch.service"
+```
+
+Take a one-time snapshot without enabling the watcher:
+
+```bash
+python3 ~/repos/j2h4u/ups-battery-monitor/scripts/ups_usb_watch.py --snapshot
+```
+
+View watcher events with:
+
+```bash
+journalctl --user -u ups-usb-watch.service
+```
+
+For evidence across boots, the system journal must be persistent and the user
+manager must linger (`loginctl enable-linger "$USER"`); otherwise boot-time
+watching and/or older journal entries may be unavailable. Watcher timestamps
+are UTC. Use them to correlate privileged kernel logs and
+`nut-driver@cyberpower.service` logs separately.
+
 ## Roadmap
 
 Delivered:

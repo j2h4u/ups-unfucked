@@ -182,6 +182,7 @@ class MonitorDaemon:
         self._started = False
         self._closed = False
         self._fatal_error: SafetyPublicationError | None = None
+        self._poll_unavailable: bool | None = None
         self._last_self_test_check_date: date | None = None
         self._first_valid_observation_monotonic_ns: int | None = None
         self._feedback_replayed = False
@@ -260,6 +261,9 @@ class MonitorDaemon:
         self._publisher.stage(context)
         self._publisher.publish(publication)
         self._publisher.clear_channel_error("poll")
+        if self._poll_unavailable is not False:
+            logger.info("Safety poll recovered" if self._poll_unavailable else "Safety poll ready")
+            self._poll_unavailable = False
 
         self._latch = calculation.next_latch
         self._save_latch()
@@ -519,6 +523,7 @@ class MonitorDaemon:
         return True, True
 
     def _handle_poll_failure(self, error: BaseException) -> tuple[bool, bool]:
+        self._poll_unavailable = True
         self._raw_low_since = None
         self._first_valid_observation_monotonic_ns = None
         self._publisher.record_channel_error("poll", error)

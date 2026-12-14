@@ -1,4 +1,6 @@
 import json
+import logging
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -163,6 +165,54 @@ def test_safety_publication_is_followed_by_minimal_telemetry(tmp_path: Path) -> 
     rows = [json.loads(line) for line in (tmp_path / "telemetry.jsonl").read_text().splitlines()]
     assert len(rows) == 4
     assert len(rows[0]) == 8
+
+
+def test_poll_recovery_is_logged_once_after_repeated_failures(tmp_path: Path, caplog) -> None:
+    caplog.set_level(logging.INFO)
+    observation = _observation("OL", 100.0)
+    daemon = _daemon(tmp_path, (), TelemetryJsonlWriter(tmp_path))
+    daemon._telemetry.read = Mock(
+        side_effect=[
+            observation,
+            OSError("offline"),
+            replace(observation, battery_voltage_v=None),
+            observation,
+            observation,
+        ]
+    )
+
+    assert [daemon._run_poll_iteration() for _ in range(5)] == [
+        (True, True),
+        (True, False),
+        (True, False),
+        (True, True),
+        (True, True),
+    ]
+    messages = [record.message for record in caplog.records]
+    assert messages.count("Safety poll ready") == 1
+    assert sum(message.startswith("Safety poll unavailable:") for message in messages) == 2
+    assert messages.count("Safety poll recovered") == 1
+    assert messages.index("Safety poll recovered") > max(
+        index
+        for index, message in enumerate(messages)
+        if message.startswith("Safety poll unavailable:")
+    )
+
+
+def test_first_poll_failure_logs_recovery_without_ready(tmp_path: Path, caplog) -> None:
+    caplog.set_level(logging.INFO)
+    observation = _observation("OL", 100.0)
+    daemon = _daemon(tmp_path, (), TelemetryJsonlWriter(tmp_path))
+    daemon._telemetry.read = Mock(side_effect=[OSError("offline"), observation, observation])
+
+    assert [daemon._run_poll_iteration() for _ in range(3)] == [
+        (True, False),
+        (True, True),
+        (True, True),
+    ]
+    messages = [record.message for record in caplog.records]
+    assert "Safety poll ready" not in messages
+    assert messages.count("Safety poll recovered") == 1
 
 
 def test_one_closed_natural_blackout_only_persists_observation(

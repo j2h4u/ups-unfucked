@@ -313,9 +313,13 @@ class VirtualUpsExporter:
 
     @property
     def watchdog_healthy(self) -> bool:
-        """Healthy watchdog is allowed only while the current safety path is fresh."""
+        """Allow a responsive monitor to survive the current publication's grace."""
         with self._lock:
-            return self._freshness_tracker.state == PublicationFreshnessState.FRESH
+            return (
+                self._last_publication is not None
+                and self._freshness_locked(self._monotonic_clock()).state
+                != PublicationFreshnessState.STALE_FAILED
+            )
 
     def record_channel_error(self, channel: str, error: BaseException | str) -> None:
         """Latch one bounded error channel without touching unrelated channels."""
