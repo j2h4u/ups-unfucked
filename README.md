@@ -30,11 +30,12 @@ compact and honest.
   floor. On telemetry loss, known-full online readings and credible battery-operation readings
   use the last modeled runtime: the wait is one quarter of runtime above the configured shutdown
   reserve, capped by the gap between that reserve and the two-minute hard floor (180 seconds with
-  the default five-minute reserve). Near the threshold, the wait is shorter. Missing, unreliable,
-  partial, or charging readings use the normal 30-second fallback. Time is measured from the last
+  the default five-minute reserve), but never less than 30 seconds, even near the threshold.
+  Missing, unreliable, partial, or charging readings use the normal 30-second fallback. Time is measured from the last
   successful publication; repeated errors do not restart it. A synthetic critical status is a
   telemetry-loss fail-safe, not a physical battery-state reading. Existing modeled low-battery
-  output is preserved. Raw firmware `LB` is observed separately; it is not the modeled threshold.
+  output is preserved immediately. A cold start without a previous publication waits at least
+  30 seconds without inventing a low-battery reading. Raw firmware `LB` is observed separately; it is not the modeled threshold.
   Model runtime is an estimate, not a guarantee. On mains, `battery.charge` reports the UPS's value
   rather than inventing 100%; unavailable measurements remain unknown.
 - `scripts/blackout-history.py` reconstructs recorded outages from raw telemetry and marks

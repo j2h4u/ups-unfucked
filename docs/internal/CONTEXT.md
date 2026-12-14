@@ -31,10 +31,11 @@ Virtual low-battery has distinct causes: the configured shutdown threshold is mo
 the two-minute hard floor is a safety bound. On polling loss, known-full online or credible battery
 readings use the last modeled runtime: wait one quarter of runtime above the configured shutdown
 reserve, capped by the reserve-to-floor gap (180 seconds for the default five-minute threshold).
-Near the threshold, this wait is shorter. Missing, unreliable, partial, or charging readings use
+The wait is never less than 30 seconds, even near the threshold. Missing, unreliable, partial, or charging readings use
 the normal 30-second fallback. Measure from the last successful publication; repeated failures do
 not restart the timer. Synthetic critical status is a telemetry-loss fail-safe, not a physical
-reading, and model runtime is not a guarantee. Existing modeled low-battery output is preserved.
+reading, and model runtime is not a guarantee. Existing modeled low-battery output is preserved
+immediately. Cold start without a previous publication waits at least 30 seconds without synthetic LB.
 Firmware `LB` is retained as a raw observation, not treated as the modeled limit. Mains-side
 `battery.charge` uses the UPS-reported percentage; do not publish a fabricated 100% when unknown.
 

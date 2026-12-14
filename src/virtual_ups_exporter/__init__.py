@@ -17,6 +17,7 @@ from threading import Lock
 from typing import Callable
 
 from src.application.publication_freshness import (
+    MIN_TELEMETRY_LOSS_GRACE_S,
     PublicationFreshness,
     PublicationFreshnessState,
     PublicationFreshnessTracker,
@@ -34,7 +35,7 @@ MAX_VIRTUAL_UPS_BYTES = 16 * 1024
 MAX_NUT_VALUE_TEXT = 512
 # Standalone exporter default; the composition root derives the production
 # value from shutdown policy and NUT transport timing.
-MAX_PUBLICATION_AGE_SEC = 30.0
+MAX_PUBLICATION_AGE_SEC = MIN_TELEMETRY_LOSS_GRACE_S
 # A sub-second alarm produced false failures when the host was briefly under
 # memory or scheduler pressure.  The systemd watchdog remains the outer safety
 # boundary; this only prevents a genuinely stuck filesystem call from hanging
@@ -175,7 +176,7 @@ class VirtualUpsExporter:
         if not math.isfinite(publication_deadline_s) or publication_deadline_s <= 0.0:
             raise ValueError("publication_deadline_s must be positive and finite")
         self.virtual_ups_path = Path(virtual_ups_path)
-        self._max_publication_age_s = max_publication_age_s
+        self._max_publication_age_s = max(MIN_TELEMETRY_LOSS_GRACE_S, max_publication_age_s)
         self._publication_deadline_s = publication_deadline_s
         self._monotonic_clock = monotonic_clock
         self._lock = Lock()
@@ -234,7 +235,10 @@ class VirtualUpsExporter:
             self._refresh_error_locked()
             self._freshness_tracker.record_success(
                 self._monotonic_clock(),
-                max_age_s=_publication_grace_s(context, self._max_publication_age_s),
+                max_age_s=max(
+                    MIN_TELEMETRY_LOSS_GRACE_S,
+                    _publication_grace_s(context, self._max_publication_age_s),
+                ),
             )
             self._staged = None
 

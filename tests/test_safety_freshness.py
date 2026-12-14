@@ -103,7 +103,7 @@ def test_recharge_eta_full_reading_ends_previous_cycle() -> None:
     assert estimator.estimate_seconds(_observation("OL CHRG", battery_pct=95.0)) is None
 
 
-@pytest.mark.parametrize(("failure_age", "expected_eta"), [(1.0, "11880"), (3.0, "0")])
+@pytest.mark.parametrize(("failure_age", "expected_eta"), [(1.0, "11880"), (30.0, "0")])
 def test_recharge_eta_retains_only_unexpired_cycle(
     tmp_path: Path,
     failure_age: float,
@@ -240,7 +240,9 @@ def test_poll_loss_uses_grace_then_explicit_lb_fail_safe(tmp_path: Path) -> None
     assert temporary.state == PublicationFreshnessState.TEMPORARILY_UNAVAILABLE
     assert "ups.status: OL" in (tmp_path / "ups.dev").read_text()
 
-    now[0] = 2.1
+    now[0] = 29.99
+    assert not exporter.handle_poll_failure(ConnectionError("still down")).fail_safe_active
+    now[0] = 30.0
     stale = exporter.handle_poll_failure(ConnectionError("NUT still down"))
     assert stale.state == PublicationFreshnessState.STALE_FAILED
     assert stale.fail_safe_active
@@ -268,7 +270,9 @@ def test_outage_loss_uses_remaining_margin_and_logs_once(tmp_path: Path, caplog)
 
     now[0] = 1.0
     assert not exporter.handle_poll_failure(ConnectionError("down")).fail_safe_active
-    now[0] = 10.1
+    now[0] = 29.99
+    assert not exporter.handle_poll_failure(ConnectionError("still down")).fail_safe_active
+    now[0] = 30.0
     assert exporter.handle_poll_failure(ConnectionError("down")).fail_safe_active
     exporter.handle_poll_failure(ConnectionError("still down"))
     assert "ups.safety.lb_source: telemetry_loss" in output.read_text()
@@ -297,8 +301,11 @@ def test_outage_loss_preserves_existing_modeled_lb(tmp_path: Path) -> None:
     original = output.read_text()
     assert " LB" in original
 
-    now[0] = 3.0
+    now[0] = 0.0
     exporter.handle_poll_failure(ConnectionError("down"))
+    assert output.read_text() == original
+    now[0] = 31.0
+    exporter.handle_poll_failure(ConnectionError("still down"))
     assert output.read_text() == original
 
 
@@ -307,9 +314,10 @@ def test_outage_loss_preserves_existing_modeled_lb(tmp_path: Path) -> None:
     [
         ("OL", BlackoutKind.ONLINE, 100.0, (44.0, 180.0)),
         ("OL", BlackoutKind.ONLINE, 100.0, (9.0, 60.0)),
-        ("OB DISCHRG", BlackoutKind.BLACKOUT_REAL, 80.0, (5 + 10 / 60, 10.0)),
-        ("OB DISCHRG", BlackoutKind.BLACKOUT_REAL, None, (5 + 10 / 60, 10.0)),
-        ("OB CAL", BlackoutKind.BLACKOUT_TEST, 80.0, (2 + 10 / 60, 10.0)),
+        ("OB DISCHRG", BlackoutKind.BLACKOUT_REAL, 80.0, (5.0, 30.0)),
+        ("OB DISCHRG", BlackoutKind.BLACKOUT_REAL, 80.0, (5 + 10 / 60, 30.0)),
+        ("OB DISCHRG", BlackoutKind.BLACKOUT_REAL, None, (5 + 10 / 60, 30.0)),
+        ("OB CAL", BlackoutKind.BLACKOUT_TEST, 80.0, (2 + 10 / 60, 30.0)),
         ("OL", BlackoutKind.ONLINE, 95.0, (44.0, 30.0)),
         ("OL CHRG", BlackoutKind.ONLINE, 100.0, (44.0, 30.0)),
         ("OL", BlackoutKind.ONLINE, None, (44.0, 30.0)),
@@ -338,7 +346,7 @@ def test_loss_deadline_uses_eligible_last_reserve(
     exporter.publish(make_safety_publication(observation, calculation))
     now[0] = deadline - 0.01
     assert not exporter.handle_poll_failure(ConnectionError("down")).fail_safe_active
-    now[0] = deadline + 0.001
+    now[0] = deadline
     assert exporter.handle_poll_failure(ConnectionError("still down")).fail_safe_active
 
 
@@ -359,6 +367,27 @@ def test_invalid_observation_shortens_extended_deadline_without_reset(tmp_path: 
     assert exporter.handle_poll_failure(
         ConnectionError("invalid"), invalidate_reserve=True
     ).fail_safe_active
+
+
+def test_custom_long_baseline_still_shortens_to_reserve_margin(tmp_path: Path) -> None:
+    now = [0.0]
+    exporter = VirtualUpsExporter(
+        virtual_ups_path=tmp_path / "ups.dev",
+        max_publication_age_s=120.0,
+        monotonic_clock=lambda: now[0],
+    )
+    observation = _observation("OB DISCHRG", battery_pct=None)
+    snapshot = _snapshot()
+    calculation = calculate_safety(
+        inputs=SafetyInputs(13.3, 20.0, BlackoutKind.BLACKOUT_REAL, 5), snapshot=snapshot
+    )
+    calculation = replace(calculation, runtime_minutes=6.0)
+    exporter.stage(PollPublicationContext(observation, snapshot, calculation, 1.0))
+    exporter.publish(make_safety_publication(observation, calculation))
+    now[0] = 59.99
+    assert not exporter.handle_poll_failure(ConnectionError("down")).fail_safe_active
+    now[0] = 60.0
+    assert exporter.handle_poll_failure(ConnectionError("still down")).fail_safe_active
 
 
 @pytest.mark.parametrize(
@@ -510,7 +539,11 @@ def test_no_file_cold_start_repeated_loss_stays_unavailable_without_synthetic_lb
     assert not output.exists()
     assert not exporter.watchdog_healthy
 
-    now[0] = 2.1
+    now[0] = 29.99
+    assert exporter.handle_poll_failure(ConnectionError("down")).state == (
+        PublicationFreshnessState.TEMPORARILY_UNAVAILABLE
+    )
+    now[0] = 30.0
     stale = exporter.handle_poll_failure(ConnectionError("NUT still unavailable"))
     assert stale.state == PublicationFreshnessState.STALE_FAILED
     assert not stale.fail_safe_active
@@ -550,7 +583,7 @@ def test_fresh_recovery_clears_only_publication_failure(tmp_path: Path) -> None:
         monotonic_clock=lambda: now[0],
     )
     _publish_online(exporter)
-    now[0] = 1.1
+    now[0] = 30.0
     exporter.handle_poll_failure(ConnectionError("NUT down"))
 
     _publish_online(exporter)
@@ -572,7 +605,7 @@ def test_failed_fail_safe_invalidates_old_output(tmp_path: Path, monkeypatch) ->
         monotonic_clock=lambda: now[0],
     )
     _publish_online(exporter)
-    now[0] = 1.1
+    now[0] = 30.0
 
     def fail_write(*_args, **_kwargs):
         raise OSError("EIO")

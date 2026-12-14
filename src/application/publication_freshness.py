@@ -7,6 +7,8 @@ from enum import StrEnum
 from src.application.safety import SAFETY_LB_FLOOR_MINUTES
 from src.domain.safety_policy import validate_shutdown_threshold_minutes
 
+MIN_TELEMETRY_LOSS_GRACE_S = 30.0
+
 
 class PublicationFreshnessState(StrEnum):
     """Bounded liveness state of the virtual safety publication."""
@@ -26,8 +28,8 @@ def telemetry_loss_grace_s(
 
     An unavailable NUT endpoint cannot distinguish an ordinary upsd restart
     from a simultaneous blackout. The explicit transport budget tolerates a
-    bounded restart; the reserve margin prevents that tolerance from consuming
-    the two-minute hard safety floor. This is a policy bound, not a claim that
+    bounded restart; the reserve margin limits longer waits, with a 30-second
+    minimum. This is a policy bound, not a claim that
     a missing reading proves the physical UPS state.
     """
     shutdown_minutes = validate_shutdown_threshold_minutes(shutdown_minutes)
@@ -48,7 +50,7 @@ def telemetry_loss_grace_s(
         (shutdown_minutes - SAFETY_LB_FLOOR_MINUTES) * 60.0,
     )
     transport_budget_s = 5.0 * float(nut_timeout_s) + 2.0 * float(polling_interval_s)
-    grace_s = min(max(30.0, transport_budget_s), reserve_margin_s)
+    grace_s = max(MIN_TELEMETRY_LOSS_GRACE_S, min(transport_budget_s, reserve_margin_s))
     if not math.isfinite(grace_s) or grace_s <= 0.0:
         raise ValueError("derived telemetry-loss grace must be positive and finite")
     return grace_s
