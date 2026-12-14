@@ -587,3 +587,19 @@ def test_receipt_cuts_off_every_observation_used_even_if_event_order_differs(
         }
     )
     assert [row["event_at"] for row in history.ir_observations()] == ["2026-08-22T00:00:30Z"]
+
+
+def test_ir_model_update_without_evidence_is_invalid_history(tmp_path: Path) -> None:
+    path = tmp_path / "history.jsonl"
+    path.write_text(
+        json.dumps(
+            {
+                "kind": "model_update",
+                "event_at": "2026-08-22T00:00:00Z",
+                "changes": {"physics.ir_compensation.k_volts_per_percent": {}},
+            }
+        )
+        + "\n"
+    )
+    with pytest.raises(ValueError, match="evidence timestamp"):
+        BatteryHistory(path).ir_observations()
