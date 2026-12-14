@@ -119,6 +119,32 @@ def test_replayed_event_does_not_count_twice() -> None:
     assert propose_ir_cohort_feedback(saved, None, _snapshot()) is None
 
 
+def test_old_conflict_does_not_block_three_new_consistent_events() -> None:
+    observations = (
+        _observation("2026-08-22T00:00:00Z", 0.018),
+        _observation("2026-08-23T00:00:00Z", 0.010),
+        _observation("2026-08-24T00:00:00Z", 0.011),
+        _observation("2026-08-25T00:00:00Z", 0.0105),
+    )
+    assert propose_ir_cohort_feedback(observations[:3], None, _snapshot()) is None
+    proposal = propose_ir_cohort_feedback(observations, None, _snapshot())
+    assert proposal is not None
+    assert proposal.to_value == pytest.approx(0.018)
+    assert proposal.evidence_at == observations[-1].evidence_at
+    assert (
+        propose_ir_cohort_feedback((*observations[1:], observations[0]), None, _snapshot())
+        == proposal
+    )
+
+
+def test_new_conflict_blocks_cohort_even_if_older_events_agree() -> None:
+    observations = tuple(
+        _observation(f"2026-08-{day:02d}T00:00:00Z", estimate)
+        for day, estimate in ((22, 0.010), (23, 0.010), (24, 0.010), (25, 0.018))
+    )
+    assert propose_ir_cohort_feedback(observations, None, _snapshot()) is None
+
+
 def test_quantization_uncertainty_above_conservative_bound_is_rejected() -> None:
     observations = (
         _observation("2026-08-22T00:00:00Z", 0.010),

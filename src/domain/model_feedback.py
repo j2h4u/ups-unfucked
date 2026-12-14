@@ -102,17 +102,19 @@ def propose_ir_cohort_feedback(
 ) -> ModelFeedbackProposal | None:
     """Return one bounded IR proposal from saved observations plus a new one.
 
-    At least three valid observations from at least two distinct ``event_at``
-    values are required. Replayed event IDs count once, the estimate is the
-    cohort median, and spread above 0.0015 k is conflict. A proposal is
+    The three latest independent observations form the cohort. Replayed event
+    IDs count once, the estimate is the cohort median, and spread above
+    0.0015 k is conflict. A proposal is
     downward-only, requires a robust 0.001 k decrement, and is capped at
     0.002 k per cohort.
     """
 
     if not _valid_snapshot(snapshot):
         return None
-    observations = _unique_observations(saved_observations, new_observation)
-    if len(observations) < 3 or len({item.event_at for item in observations}) < 2:
+    observations = sorted(
+        _unique_observations(saved_observations, new_observation), key=lambda item: item.event_at
+    )[-3:]
+    if len(observations) < 3:
         return None
     estimates = tuple(item.estimate for item in observations)
     if max(item.uncertainty for item in observations) > _MAX_OBSERVATION_UNCERTAINTY_K:

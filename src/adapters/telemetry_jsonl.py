@@ -262,7 +262,7 @@ class TelemetryJsonlWriter:
                 self._remember_recent_observation(observation, pending=False)
                 return True
             self._post_full_until = None
-        self._remember_silent_observation(observation)
+        self._remember_recent_observation(observation, pending=True)
         return False
 
     def _write_recharge(self, observation: PhysicalObservation) -> bool:
@@ -309,9 +309,6 @@ class TelemetryJsonlWriter:
     def upsert_model_update(self, receipt: Mapping[str, Any]) -> bool:
         """Recover a model receipt into history idempotently."""
         return self._history.upsert_model_update(receipt)
-
-    def _remember_silent_observation(self, observation: PhysicalObservation) -> None:
-        self._remember_recent_observation(observation, pending=True)
 
     def _retry_summary(self) -> None:
         if time.monotonic() < self._retry_after:
