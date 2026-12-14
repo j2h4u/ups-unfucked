@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Mapping
+import tempfile
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -98,15 +99,28 @@ def encode(record: Mapping[str, Any]) -> bytes:
 
 
 def append(path: Path, record: Mapping[str, Any]) -> None:
-    line = encode(record)
+    append_many(path, (record,))
+
+
+def append_many(path: Path, records: Iterable[Mapping[str, Any]]) -> None:
+    data = b"".join(encode(record) for record in records)
     if path.name != TELEMETRY_FILENAME:
         raise EventPathError(f"telemetry must be stored as {TELEMETRY_FILENAME}")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
+    flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
     fd = os.open(path, flags, 0o600)
     try:
-        _write_all(fd, line)
-        os.fsync(fd)
+        start = os.lseek(fd, 0, os.SEEK_END)
+        if start:
+            os.lseek(fd, -1, os.SEEK_END)
+            if os.read(fd, 1) != b"\n":
+                raise EventCorruptionError("telemetry has a torn tail")
+        try:
+            _write_all(fd, data)
+            os.fsync(fd)
+        except OSError:
+            os.ftruncate(fd, start)
+            raise
     finally:
         os.close(fd)
 
@@ -134,6 +148,43 @@ def read(path: Path) -> MinimalEvent:
             raise EventCorruptionError(f"invalid telemetry sample: {exc}") from exc
         records.append(TelemetrySample(**value))
     return MinimalEvent(path, tuple(records))
+
+
+def recover_tail(path: Path) -> None:
+    """Preserve an incomplete final record before restoring line boundaries."""
+    if not path.exists():
+        return
+    data = path.read_bytes()
+    if not data or data.endswith(b"\n"):
+        return
+    start = data.rfind(b"\n") + 1
+    tail = data[start:]
+    try:
+        value = json.loads(tail)
+        if not isinstance(value, dict):
+            raise EventValidationError("telemetry record is not an object")
+        _validate_sample(value)
+    except (UnicodeDecodeError, json.JSONDecodeError, EventValidationError):
+        fd, _ = tempfile.mkstemp(prefix="telemetry-torn-", suffix=".bin", dir=path.parent)
+        try:
+            _write_all(fd, tail)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        directory_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+        with path.open("r+b") as stream:
+            stream.truncate(start)
+            stream.flush()
+            os.fsync(stream.fileno())
+    else:
+        with path.open("ab") as stream:
+            stream.write(b"\n")
+            stream.flush()
+            os.fsync(stream.fileno())
 
 
 def _validate_sample(value: Mapping[str, Any]) -> None:

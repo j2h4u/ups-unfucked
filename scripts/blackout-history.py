@@ -61,32 +61,39 @@ def _episodes(
     start: datetime,
     end: datetime,
     classifications: dict[str, str] | None = None,
-) -> tuple[tuple[str, str | None], ...]:
-    found: list[tuple[str, str | None]] = []
+) -> tuple[tuple[str, str | None, str], ...]:
+    found: list[tuple[str, str | None, str]] = []
     active: str | None = None
-    for value in read(path).records:
+    ambiguous = False
+    records = read(path).records
+    if not records:
+        raise ValueError("telemetry journal is empty; history is unavailable")
+    for value in records:
         at = str(value["at"])
         flags = frozenset(str(value["status"]).split())
         if "OB" in flags or "CAL" in flags:
             active = active or at
+            ambiguous = ambiguous or "CAL" in flags
         elif active is not None and "OL" in flags:
-            kind = (classifications or {}).get(active)
+            kind = (classifications or {}).get(active, "unknown" if ambiguous else "blackout")
             if kind != "self_test":
                 if start <= _utc(active) < end:
-                    found.append((active, at))
+                    found.append((active, at, kind))
             active = None
+            ambiguous = False
     if active is not None and start <= _utc(active) < end:
-        kind = (classifications or {}).get(active)
+        kind = (classifications or {}).get(active, "unknown" if ambiguous else "blackout")
         if kind != "self_test":
-            found.append((active, None))
+            found.append((active, None, kind))
     return tuple(found)
 
 
 def _classifications(path: Path) -> dict[str, str]:
-    if not path.exists():
-        return {}
+    content = path.read_text()
+    if content and not content.endswith("\n"):
+        raise ValueError("history journal has a torn tail")
     result: dict[str, str] = {}
-    for line_number, line in enumerate(path.read_text().splitlines(), 1):
+    for line_number, line in enumerate(content.splitlines(), 1):
         value = json.loads(line)
         if not isinstance(value, dict):
             raise ValueError(f"history line {line_number} is not an object")
@@ -95,15 +102,18 @@ def _classifications(path: Path) -> dict[str, str]:
     return result
 
 
-def _render(start: datetime, end: datetime, episodes: tuple[tuple[str, str | None], ...]) -> str:
+def _render(
+    start: datetime, end: datetime, episodes: tuple[tuple[str, str | None, str], ...]
+) -> str:
     lines = [
         f"UTC range: [{start.isoformat(timespec='seconds').replace('+00:00', 'Z')}, "
         f"{end.isoformat(timespec='seconds').replace('+00:00', 'Z')})",
-        f"Natural blackouts: {len(episodes)}",
+        f"Natural blackouts: {sum(kind == 'blackout' for _, _, kind in episodes)}",
     ]
     lines.extend(
-        f"- {loss} mains loss; restoration: {restoration or 'not observed'}"
-        for loss, restoration in episodes
+        f"- {loss} {'mains loss' if kind == 'blackout' else 'unclassified discharge'}; "
+        f"restoration: {restoration or 'not observed'}"
+        for loss, restoration, kind in episodes
     )
     if not episodes:
         lines.append("No natural blackouts in range.")
@@ -122,7 +132,7 @@ def main(argv: list[str] | None = None) -> None:
         start, end = _period(arguments)
         path = state_dir / "telemetry.jsonl"
         history = _classifications(state_dir / "history.jsonl")
-        episodes = _episodes(path, start, end, history) if path.exists() else ()
+        episodes = _episodes(path, start, end, history)
     except (EventStoreError, json.JSONDecodeError, OSError, TypeError, ValueError) as error:
         print(f"blackout-history: {error}", file=sys.stderr)
         raise SystemExit(2) from error

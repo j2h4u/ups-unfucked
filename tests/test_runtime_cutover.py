@@ -234,6 +234,39 @@ def _closed_episode() -> tuple[dict[str, object], ...]:
     )
 
 
+def test_attempt_after_restart_requires_online_evidence_before_learning() -> None:
+    attempts = ("2026-08-22T00:00:00Z",)
+    event = "2026-08-22T00:01:00Z"
+    assert monitor.ambiguous_attempt(event, attempts, (), 12)
+    assert not monitor.ambiguous_attempt(
+        event, attempts, ({"at": "2026-08-22T00:00:30Z", "status": "OL"},), 12
+    )
+    assert monitor.ambiguous_attempt(
+        "2026-08-22T00:00:10Z",
+        attempts,
+        ({"at": "2026-08-22T00:00:05Z", "status": "OL"},),
+        12,
+    )
+
+
+def test_failed_feedback_replays_durable_episode_on_next_poll(tmp_path: Path, monkeypatch) -> None:
+    daemon = _daemon(tmp_path, (), TelemetryJsonlWriter(tmp_path), _Model())
+    daemon._feedback_replayed = True
+    calls = []
+
+    def apply(episodes):
+        calls.append(episodes)
+        if len(calls) == 1:
+            raise OSError("temporary feedback failure")
+
+    monkeypatch.setattr(daemon, "_apply_feedback", apply)
+    daemon._run_model_feedback(_closed_episode())
+    assert not daemon._feedback_replayed
+    daemon._run_model_feedback(None)
+    assert daemon._feedback_replayed
+    assert len(calls) == 2
+
+
 def test_three_consistent_observations_use_one_atomic_feedback_write(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -513,7 +546,7 @@ def test_successful_command_is_not_provenance_across_daemon_restart(
 
     assert result.calculation.event_class == BlackoutKind.BLACKOUT_REAL
     history = [json.loads(line) for line in (tmp_path / "history.jsonl").read_text().splitlines()]
-    assert [row["kind"] for row in history] == ["blackout"]
+    assert [row["kind"] for row in history] == ["self_test_attempt", "blackout"]
 
 
 def test_successful_quick_test_attributes_one_mixed_battery_episode(
@@ -525,7 +558,7 @@ def test_successful_quick_test_attributes_one_mixed_battery_episode(
         _observation("OL", 100.0, monotonic_ns=1_000_000_000),
         _observation("OL", 100.0, monotonic_ns=121_000_000_000),
         _observation("CAL DISCHRG", 99.0, monotonic_ns=122_000_000_000),
-        _observation("OB DISCHRG", 98.0, monotonic_ns=123_000_000_000),
+        _observation("CAL OB DISCHRG", 98.0, monotonic_ns=123_000_000_000),
         _observation("OL", 100.0, monotonic_ns=124_000_000_000),
     )
     daemon = _daemon(tmp_path, observations, TelemetryJsonlWriter(tmp_path))
@@ -536,7 +569,7 @@ def test_successful_quick_test_attributes_one_mixed_battery_episode(
     assert results[2].calculation.event_class == BlackoutKind.BLACKOUT_TEST
     assert results[3].calculation.event_class == BlackoutKind.BLACKOUT_TEST
     history = [json.loads(line) for line in (tmp_path / "history.jsonl").read_text().splitlines()]
-    assert [row["kind"] for row in history] == ["self_test"]
+    assert [row["kind"] for row in history] == ["self_test_attempt", "self_test"]
 
 
 def test_uncommanded_cal_is_real_for_safety_and_history(tmp_path: Path) -> None:
@@ -574,4 +607,72 @@ def test_success_marker_is_one_shot_for_the_next_natural_blackout(
     assert results[2].calculation.event_class == BlackoutKind.BLACKOUT_TEST
     assert results[4].calculation.event_class == BlackoutKind.BLACKOUT_REAL
     history = [json.loads(line) for line in (tmp_path / "history.jsonl").read_text().splitlines()]
-    assert [row["kind"] for row in history] == ["self_test", "blackout"]
+    assert [row["kind"] for row in history] == ["self_test_attempt", "self_test", "blackout"]
+
+
+def test_failed_attempt_survives_restart_and_blocks_repeat(tmp_path: Path, monkeypatch) -> None:
+    command = Mock(side_effect=RuntimeError("uncertain delivery"))
+    monkeypatch.setattr(monitor, "_run_quick_self_test", command)
+    observations = (
+        _observation("OL", 100.0, monotonic_ns=1_000_000_000),
+        _observation("OL", 100.0, monotonic_ns=121_000_000_000),
+    )
+    for _ in range(2):
+        daemon = _daemon(tmp_path, observations, TelemetryJsonlWriter(tmp_path))
+        daemon.poll_once()
+        daemon.poll_once()
+    command.assert_called_once()
+
+
+def test_real_ob_after_command_overrides_test_attribution(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(monitor, "_run_quick_self_test", Mock())
+    observations = (
+        _observation("OL", 100.0, monotonic_ns=1_000_000_000),
+        _observation("OL", 100.0, monotonic_ns=121_000_000_000),
+        _observation("CAL", 99.0, monotonic_ns=122_000_000_000),
+        _observation("OB", 98.0, monotonic_ns=123_000_000_000),
+    )
+    daemon = _daemon(tmp_path, observations, TelemetryJsonlWriter(tmp_path))
+    results = [daemon.poll_once() for _ in observations]
+    assert results[-1].calculation.event_class == BlackoutKind.BLACKOUT_REAL
+
+
+def test_quick_test_waits_for_full_charge_same_day(tmp_path: Path, monkeypatch) -> None:
+    command = Mock()
+    monkeypatch.setattr(monitor, "_run_quick_self_test", command)
+    observations = (
+        _observation("OL", 99.0, monotonic_ns=1_000_000_000),
+        _observation("OL", 99.0, monotonic_ns=121_000_000_000),
+        _observation("OL", 100.0, monotonic_ns=122_000_000_000),
+    )
+    daemon = _daemon(tmp_path, observations, TelemetryJsonlWriter(tmp_path))
+    for _ in observations:
+        daemon.poll_once()
+    command.assert_called_once()
+
+
+@pytest.mark.parametrize("failure", ["invalid_history", "sync", "wrong_target", "stopping"])
+def test_quick_test_skips_when_attempt_cannot_be_safely_dispatched(
+    tmp_path: Path, monkeypatch, failure: str
+) -> None:
+    command = Mock()
+    monkeypatch.setattr(monitor, "_run_quick_self_test", command)
+    observations = (
+        _observation("OL", 100.0, monotonic_ns=1_000_000_000),
+        _observation("OL", 100.0, monotonic_ns=121_000_000_000),
+    )
+    daemon = _daemon(tmp_path, observations, TelemetryJsonlWriter(tmp_path))
+    if failure == "invalid_history":
+        (tmp_path / "history.jsonl").write_text('{"kind":')
+    elif failure == "sync":
+        monkeypatch.setattr(
+            daemon._telemetry_writer, "record_self_test_attempt", Mock(side_effect=OSError())
+        )
+    elif failure == "wrong_target":
+        daemon.config = Config(model_dir=tmp_path, ups_name="another-ups")
+    else:
+        daemon._started = True
+        daemon._running = False
+    daemon.poll_once()
+    daemon.poll_once()
+    command.assert_not_called()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from collections import deque
 from collections.abc import Mapping
@@ -15,9 +16,18 @@ from src.adapters.battery_history import (
     canonical_timestamp,
 )
 from src.adapters.jsonl_errors import EventCorruptionError
-from src.adapters.minimal_event_file import MinimalEvent, TelemetrySample, append, sample
+from src.adapters.minimal_event_file import (
+    MinimalEvent,
+    TelemetrySample,
+    append,
+    append_many,
+    recover_tail,
+    sample,
+)
 from src.adapters.minimal_event_file import read as _read
 from src.domain.values import BlackoutKind, PhysicalObservation
+
+logger = logging.getLogger(__name__)
 
 
 class TelemetryJsonlWriter:
@@ -36,7 +46,9 @@ class TelemetryJsonlWriter:
         self._episode_active = False
         self._episode_records: list[dict[str, object]] = []
         self._episode_kind: BlackoutKind = BlackoutKind.BLACKOUT_REAL
-        self._completed_episode: tuple[dict[str, object], ...] | None = None
+        self._completed_episodes: deque[tuple[dict[str, object], ...]] = deque()
+        self._pending_summaries: deque[tuple[list[dict[str, object]], BlackoutKind]] = deque()
+        self._summary_replay_needed = False
         self._recharging = False
         self._silent_window = (
             timedelta(seconds=silent_window_sec) if silent_window_sec is not None else None
@@ -47,16 +59,18 @@ class TelemetryJsonlWriter:
         self._silent_observations: list[PhysicalObservation] = []
         self._post_full_until: datetime | None = None
         self._recharge_start: PhysicalObservation | None = None
-        self._restore_active_episode()
-        self._reconcile_closed_episodes()
-
-    def _restore_active_episode(self) -> None:
-        if not self._path.exists():
-            return
+        self._reconcile_records: tuple[TelemetrySample, ...] | None = None
         try:
-            records = _read(self._path).records
-        except EventCorruptionError:
-            return
+            recover_tail(self._path)
+            records = _read(self._path).records if self._path.exists() else ()
+            self._restore_active_episode(records)
+            self._reconcile_records = records
+            self._reconcile_closed_episodes(records)
+            self._reconcile_records = None
+        except (EventCorruptionError, OSError, ValueError):
+            logger.exception("Cannot restore telemetry history")
+
+    def _restore_active_episode(self, records: tuple[TelemetrySample, ...]) -> None:
         if not records:
             return
         if _active_status(records[-1].get("status")):
@@ -91,40 +105,58 @@ class TelemetryJsonlWriter:
         if not self._recharging:
             return
         start = len(records) - 1
-        while start > 0 and _charging_status(records[start - 1].get("status")):
+        while (
+            start > 0
+            and _charging_status(records[start - 1].get("status"))
+            and _parse_observation_time(records[start]["at"])
+            - _parse_observation_time(records[start - 1]["at"])
+            == timedelta(seconds=1)
+        ):
             start -= 1
         # Preserve the first durable charging point so a daemon restart does
         # not throw away an already useful charge slope.
         self._recharge_start = _observation_from_row(records[start])
 
-    def _reconcile_closed_episodes(self) -> None:
+    def _reconcile_closed_episodes(self, records: tuple[TelemetrySample, ...]) -> None:
         """Recover summaries whose raw terminal OL was durable before a restart."""
-        if not self._path.exists():
+        candidates = _closed_episodes(records)
+        if not candidates:
             return
-        try:
-            records = _read(self._path).records
-        except EventCorruptionError:
-            return
-        candidate = _latest_closed_episode(records)
-        if candidate is None:
-            return
-        start, end = candidate
-        start_at = _canonical_sample_time(records[start])
         episode_starts = {
             at
             for at, kind in self._history.event_kinds().items()
             if kind in {"blackout", "self_test"}
         }
-        if start_at in episode_starts or any(at >= start_at for at in episode_starts):
-            return
-        context_start = max(0, start - PRE_DISCHARGE_VOLTAGE_SLIDING_WINDOW_SECONDS - 1)
-        self._history.episode(
-            [dict(row) for row in records[context_start : end + 1]],
-            physical_kind=BlackoutKind.BLACKOUT_REAL,
-        )
+        if not episode_starts:
+            candidates = candidates[-1:]
+        for start, end in candidates:
+            start_at = _canonical_sample_time(records[start])
+            if any(at >= start_at for at in episode_starts):
+                continue
+            if not any(
+                "OB" in row["status"].split() and row["input_v"] == 0 for row in records[start:end]
+            ):
+                logger.warning("Cannot recover episode %s: origin is unknown", start_at)
+                continue
+            context_start = max(0, start - PRE_DISCHARGE_VOLTAGE_SLIDING_WINDOW_SECONDS - 1)
+            while context_start < start and any(
+                _active_status(row.get("status")) for row in records[context_start:start]
+            ):
+                context_start += 1
+            recovered = [dict(row) for row in records[context_start : end + 1]]
+            self._history.episode(recovered, physical_kind=BlackoutKind.BLACKOUT_REAL)
+            self._completed_episodes.append(tuple(recovered))
 
     def write(self, observation: PhysicalObservation, physical_kind: BlackoutKind) -> bool:
         """Append one eligible sample; return whether a line was written."""
+        if self._reconcile_records is not None:
+            try:
+                self._reconcile_closed_episodes(self._reconcile_records)
+            except (OSError, ValueError):
+                logger.exception("Cannot recover episode summaries; will retry")
+            else:
+                self._reconcile_records = None
+        self._retry_summary()
         if physical_kind in {
             BlackoutKind.BLACKOUT_REAL,
             BlackoutKind.BLACKOUT_TEST,
@@ -133,11 +165,14 @@ class TelemetryJsonlWriter:
                 row = _sample(observation)
                 append(self._path, row)
                 self._episode_records.append(row)
+                if physical_kind == BlackoutKind.BLACKOUT_REAL:
+                    self._episode_kind = physical_kind
                 return True
             context = self._event_context_rows()
-            self._flush_silent_observations()
             row = _sample(observation)
-            append(self._path, row)
+            pending = sorted(self._silent_observations, key=_observation_time)
+            append_many(self._path, [*(_sample(item) for item in pending), row])
+            self._silent_observations.clear()
             if not self._episode_active:
                 self._episode_kind = (
                     physical_kind
@@ -164,9 +199,13 @@ class TelemetryJsonlWriter:
             self._remember_recent_observation(observation, pending=False)
             records = self._episode_records
             self._episode_records = []
-            self._history.episode(records, physical_kind=self._episode_kind)
-            self._completed_episode = tuple(records)
+            if self._pending_summaries:
+                self._summary_replay_needed = True
+                logger.error("Summary backlog: later episodes will be recovered from telemetry")
+            else:
+                self._pending_summaries.append((records, self._episode_kind))
             self._episode_kind = BlackoutKind.BLACKOUT_REAL
+            self._retry_summary()
             return True
         if self._recharging:
             return self._write_recharge(observation)
@@ -196,13 +235,20 @@ class TelemetryJsonlWriter:
 
     def take_completed_episode(self) -> tuple[dict[str, object], ...] | None:
         """Return a newly closed episode once, after its telemetry is durable."""
-        completed = self._completed_episode
-        self._completed_episode = None
-        return completed
+        return self._completed_episodes.popleft() if self._completed_episodes else None
 
     def event_kinds(self) -> dict[str, str]:
         """Expose the small history index needed to avoid repeat feedback."""
         return self._history.event_kinds()
+
+    def self_test_attempts(self) -> tuple[str, ...]:
+        return self._history.self_test_attempts()
+
+    def recent_self_test_attempt(self, cutoff: datetime) -> bool:
+        return self._history.recent_self_test_attempt(cutoff)
+
+    def record_self_test_attempt(self, at: datetime) -> None:
+        self._history.self_test_attempt(at)
 
     def recharge_start(self) -> PhysicalObservation | None:
         """Return the durable start of an unfinished explicit recharge."""
@@ -224,10 +270,28 @@ class TelemetryJsonlWriter:
     def _remember_silent_observation(self, observation: PhysicalObservation) -> None:
         self._remember_recent_observation(observation, pending=True)
 
-    def _flush_silent_observations(self) -> None:
-        for observation in sorted(self._silent_observations, key=_observation_time):
-            append(self._path, _sample(observation))
-            self._silent_observations.remove(observation)
+    def _retry_summary(self) -> None:
+        if not self._pending_summaries:
+            self._replay_delayed_summaries()
+            return
+        records, kind = self._pending_summaries[0]
+        try:
+            self._history.episode(records, physical_kind=kind)
+        except (OSError, ValueError):
+            logger.exception("Cannot persist episode summary; will retry")
+            return
+        self._completed_episodes.append(tuple(records))
+        self._pending_summaries.popleft()
+        self._replay_delayed_summaries()
+
+    def _replay_delayed_summaries(self) -> None:
+        if self._summary_replay_needed:
+            try:
+                self._reconcile_closed_episodes(_read(self._path).records)
+            except (EventCorruptionError, OSError, ValueError):
+                logger.exception("Cannot replay delayed summaries")
+            else:
+                self._summary_replay_needed = False
 
     def _remember_recent_observation(
         self, observation: PhysicalObservation, *, pending: bool
@@ -339,20 +403,20 @@ def _canonical_sample_time(record: TelemetrySample) -> str:
     return canonical_timestamp(record["at"])
 
 
-def _latest_closed_episode(
+def _closed_episodes(
     records: tuple[TelemetrySample, ...],
-) -> tuple[int, int] | None:
-    for index in range(len(records) - 1, -1, -1):
-        if not _active_status(records[index].get("status")):
-            continue
-        start = index
-        while start > 0 and _active_status(records[start - 1].get("status")):
-            start -= 1
-        end = index + 1
-        while end < len(records) and _active_status(records[end].get("status")):
-            end += 1
-        return (start, end) if end < len(records) else None
-    return None
+) -> list[tuple[int, int]]:
+    episodes = []
+    start = None
+    for index, record in enumerate(records):
+        if _active_status(record.get("status")):
+            if start is None:
+                start = index
+        elif start is not None:
+            if _online_status(record.get("status")):
+                episodes.append((start, index))
+            start = None
+    return episodes
 
 
 def _below_full(observation: PhysicalObservation) -> bool:

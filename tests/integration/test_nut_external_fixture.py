@@ -17,6 +17,9 @@ from typing import Callable
 
 import pytest
 
+from src.virtual_ups_exporter import VirtualUpsExporter
+from tests.test_safety_freshness import _publish_online
+
 WAIT_SECONDS = 8.0
 COMMAND_TIMEOUT_SECONDS = 1.0
 NUT_USERNAME = "fixture-monitor"
@@ -390,3 +393,80 @@ def test_explicit_ob_lb_reaches_upsmon_and_only_temp_shutdown_marker(
     assert nut_sandbox.powerdown_flag.exists()
     assert nut_sandbox.powerdown_flag.read_text(encoding="utf-8") == "upsmon-shutdown-file"
     assert (nut_sandbox.pid / "upsmon.pid").is_file()
+
+
+@pytest.mark.parametrize("component", ["driver", "server"])
+def test_driver_loss_and_return_preserves_monitor_safety(
+    nut_sandbox: NutSandbox, component: str
+) -> None:
+    nut_sandbox.write_data("OL")
+    nut_sandbox.write_config()
+    nut_sandbox.start_driver()
+    nut_sandbox.start_server()
+    nut_sandbox.wait_for(lambda: nut_sandbox.status() == "OL", "initial status")
+    nut_sandbox.start_monitor()
+    nut_sandbox.wait_for(lambda: (nut_sandbox.pid / "upsmon.pid").exists(), "monitor startup")
+    time.sleep(2)
+
+    nut_sandbox._stop_process(nut_sandbox.named_processes[component])
+    nut_sandbox.wait_for(lambda: nut_sandbox.status() is None, f"{component} loss")
+    if component == "driver":
+        nut_sandbox.start_driver()
+    else:
+        nut_sandbox.start_server()
+    nut_sandbox.wait_for(lambda: nut_sandbox.status() == "OL", f"{component} return")
+    assert not nut_sandbox.shutdown_marker.exists()
+    assert nut_sandbox.named_processes["monitor"].poll() is None
+
+
+@pytest.mark.parametrize("initial_status,shutdown_expected", [("OL", False), ("OB", True)])
+def test_sustained_driver_loss_depends_on_last_known_power_state(
+    nut_sandbox: NutSandbox, initial_status: str, shutdown_expected: bool
+) -> None:
+    nut_sandbox.write_data(initial_status)
+    nut_sandbox.write_config()
+    nut_sandbox.start_driver()
+    nut_sandbox.start_server()
+    nut_sandbox.wait_for(lambda: nut_sandbox.status() == initial_status, "initial status")
+    nut_sandbox.start_monitor()
+    nut_sandbox.wait_for(lambda: (nut_sandbox.pid / "upsmon.pid").exists(), "monitor startup")
+    time.sleep(2)
+
+    nut_sandbox.stop_driver()
+    nut_sandbox.wait_for(lambda: nut_sandbox.status() is None, "driver loss")
+    if shutdown_expected:
+        nut_sandbox.wait_for(nut_sandbox.shutdown_marker.exists, "safe shutdown marker")
+    else:
+        time.sleep(5)
+        assert not nut_sandbox.shutdown_marker.exists()
+
+
+def test_exporter_loss_recovery_and_expiry_reach_upsmon(nut_sandbox: NutSandbox) -> None:
+    now = [0.0]
+    exporter = VirtualUpsExporter(
+        virtual_ups_path=nut_sandbox.data_file,
+        max_publication_age_s=30,
+        monotonic_clock=lambda: now[0],
+    )
+    _publish_online(exporter)
+    nut_sandbox.write_config()
+    nut_sandbox.start_driver()
+    nut_sandbox.start_server()
+    nut_sandbox.wait_for(lambda: nut_sandbox.status() == "OL", "published OL")
+    nut_sandbox.start_monitor()
+    nut_sandbox.wait_for(lambda: (nut_sandbox.pid / "upsmon.pid").exists(), "monitor startup")
+
+    now[0] = 10
+    exporter.handle_poll_failure(ConnectionError("physical input unavailable"))
+    assert nut_sandbox.status() == "OL"
+    assert not nut_sandbox.shutdown_marker.exists()
+    _publish_online(exporter)
+    now[0] = 31
+    exporter.handle_poll_failure(ConnectionError("physical input unavailable again"))
+    assert nut_sandbox.status() == "OL"
+    assert not nut_sandbox.shutdown_marker.exists()
+
+    now[0] = 41
+    exporter.handle_poll_failure(ConnectionError("physical input unavailable too long"))
+    nut_sandbox.wait_for(lambda: "LB" in (nut_sandbox.status() or ""), "exported low battery")
+    nut_sandbox.wait_for(nut_sandbox.shutdown_marker.exists, "safe shutdown marker")

@@ -22,15 +22,26 @@ compact and honest.
 - An eligible closed natural blackout may produce one compact, durable load-step IR observation.
   Three consistent observations can produce one bounded automatic IR update; every observation and
   applied change, its size, source event, and reason are appended to `history.jsonl`.
-- If no blackout or calibration/self-test has occurred for 14 days and the UPS is online at 100%,
-  the daemon may run one automatic quick self-test. Its one-second samples capture the initial
-  voltage sag, minimum voltage, and load for comparison with later events. This is operational
-  evidence, never a capacity or battery-health claim.
-- The installer installs the daemon and NUT-facing integration. The optional MOTD script gives a
-  short status line at login.
+- After a 14-day quiet period, once the UPS is fully charged and online, the daemon records a
+  durable self-test attempt before sending the NUT command. Failed or uncertain attempts also
+  count toward the cooldown; an attempt is not proof that discharge occurred. Captured samples are
+  operational evidence, never a capacity or battery-health claim.
+- Virtual low-battery status is based on the configured shutdown threshold or a two-minute hard
+  floor. If polling fails after a prior publication, stale output can trigger a synthetic critical
+  status after 30 seconds, or earlier during battery operation when the remaining modeled reserve
+  margin is smaller. This is a telemetry-loss fail-safe, not a physical battery-state reading.
+  Existing modeled low-battery output is preserved. Raw firmware `LB` is observed separately; it
+  is not the modeled threshold. On mains, `battery.charge` reports the UPS's value rather than
+  inventing 100%; unavailable measurements remain unknown.
+- `scripts/blackout-history.py` reconstructs recorded outages from raw telemetry and marks
+  ambiguous discharges as unclassified. The installer configures and verifies the service and NUT
+  integration; optional user MOTD installation is separate.
 
 The monitor reports what its sensors observed. It does not infer exact capacity, state of health,
-temperature, current, or an empty-battery endpoint when those measurements are unavailable.
+temperature, current, or an empty-battery endpoint when those measurements are unavailable. Raw
+telemetry is the evidence source for observed discharge; derived summaries can be replayed from
+it, but the original self-test-attempt record exists only in `history.jsonl`. Missing, corrupt,
+or lost raw evidence cannot be reconstructed and must not be replaced with guessed values.
 
 The fixed NUT name, five-minute shutdown threshold, and stock 7.2 Ah rating live in the frozen
 Python `Config`. This single-host service has no operator-facing configuration file; `model.json` is

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import signal
@@ -21,7 +22,9 @@ from src.application.publication_freshness import (
     PublicationFreshnessTracker,
 )
 from src.application.safety import SafetyCalculation, SafetyPublication
+from src.domain.safety_policy import SAFETY_LB_FLOOR_MINUTES, validate_shutdown_threshold_minutes
 from src.domain.values import (
+    BlackoutKind,
     FrozenModelSnapshot,
     PhysicalObservation,
 )
@@ -40,6 +43,7 @@ PUBLICATION_DEADLINE_SEC = 10.0
 # The UPS reports charge in whole percentage points. Waiting for two steps
 # halves the quantization error before presenting a necessarily approximate ETA.
 RECHARGE_ETA_MIN_GAIN_PERCENT = 2.0
+logger = logging.getLogger(__name__)
 
 
 class SafetyPublicationError(RuntimeError):
@@ -52,6 +56,7 @@ class PollPublicationContext:
     snapshot: FrozenModelSnapshot
     calculation: SafetyCalculation
     poll_latency_ms: float
+    shutdown_threshold_minutes: int = 5
 
 
 @dataclass(slots=True)
@@ -64,8 +69,14 @@ class RechargeEtaEstimator:
     def estimate_seconds(self, observation: PhysicalObservation) -> int | None:
         raw_status = set(observation.raw_status.split())
         percent = observation.battery_pct
-        if "OL" not in raw_status or "CHRG" not in raw_status or percent is None:
-            self._reset()
+        if (
+            "OL" not in raw_status
+            or "CHRG" not in raw_status
+            or raw_status.intersection({"OB", "CAL"})
+            or percent is None
+            or percent >= 100.0
+        ):
+            self.reset()
             return None
         if self._started_at is None or self._started_percent is None:
             self._start(observation.wall_time_utc, percent)
@@ -86,7 +97,7 @@ class RechargeEtaEstimator:
         self._started_at = at
         self._started_percent = percent
 
-    def _reset(self) -> None:
+    def reset(self) -> None:
         self._started_at = None
         self._started_percent = None
 
@@ -109,6 +120,7 @@ class VirtualUpsExporter:
             raise ValueError("publication_deadline_s must be positive and finite")
         self.virtual_ups_path = Path(virtual_ups_path)
         self._max_publication_age_s = max_publication_age_s
+        self._shutdown_threshold_minutes = 5
         self._publication_deadline_s = publication_deadline_s
         self._monotonic_clock = monotonic_clock
         self._lock = Lock()
@@ -131,6 +143,7 @@ class VirtualUpsExporter:
         """Freeze the physical/model context consumed by the next publication."""
         if not math.isfinite(context.poll_latency_ms) or context.poll_latency_ms < 0.0:
             raise ValueError("poll_latency_ms must be finite and non-negative")
+        validate_shutdown_threshold_minutes(context.shutdown_threshold_minutes)
         with self._lock:
             self._staged = context
 
@@ -162,6 +175,7 @@ class VirtualUpsExporter:
                     f"virtual UPS publication failed: {self._last_error}"
                 ) from exc
             self._last_publication = publication
+            self._shutdown_threshold_minutes = context.shutdown_threshold_minutes
             self._poll_error = None
             self._refresh_error_locked()
             self._freshness_tracker.record_success(self._monotonic_clock())
@@ -186,8 +200,32 @@ class VirtualUpsExporter:
                     freshness.reason,
                     freshness.fail_safe_active,
                 )
+            publication = self._last_publication
+            if publication is not None and "LB" in publication.virtual_status_token.split():
+                if freshness.state == PublicationFreshnessState.STALE_FAILED:
+                    self._recharge_eta.reset()
+                return freshness
+            if self._freshness_tracker.fail_safe_active:
+                return freshness
+            if (
+                publication is not None
+                and publication.event_class != BlackoutKind.ONLINE
+                and freshness.age_s is not None
+            ):
+                threshold = (
+                    self._shutdown_threshold_minutes
+                    if publication.event_class == BlackoutKind.BLACKOUT_REAL
+                    else SAFETY_LB_FLOOR_MINUTES
+                )
+                remaining_s = (publication.modeled_runtime_minutes - threshold) * 60.0
+                if freshness.age_s >= remaining_s:
+                    self._freshness_tracker.mark_stale(fail_safe_active=False)
+                    freshness = self._freshness_locked(
+                        self._monotonic_clock() if now is None else now
+                    )
             if freshness.state == PublicationFreshnessState.TEMPORARILY_UNAVAILABLE:
                 return freshness
+            self._recharge_eta.reset()
             if not self._freshness_tracker.has_prior_publication and self._last_publication is None:
                 # An unavailable NUT endpoint cannot distinguish an upsd
                 # restart from a simultaneous blackout. Without one current
@@ -212,6 +250,11 @@ class VirtualUpsExporter:
                     f"fail-safe UPS publication failed: {self._last_error}"
                 ) from exc
             self._freshness_tracker.mark_stale(fail_safe_active=True)
+            logger.warning(
+                "Safety low battery published due to lost telemetry: %s",
+                reason,
+                extra={"event_type": "safety_telemetry_loss_lb"},
+            )
             self._staged = None
             return self._freshness_locked(self._monotonic_clock() if now is None else now)
 
@@ -268,17 +311,16 @@ class VirtualUpsExporter:
         charge_percent: float | int | None = calculation.charge_percent
         runtime_seconds: int | None = max(0, round(calculation.runtime_minutes * 60.0))
         recharge_eta_seconds = self._recharge_eta.estimate_seconds(observation)
-        if "OL" in raw_status and "CHRG" in raw_status:
+        online = "OL" in raw_status and not raw_status.intersection({"OB", "CAL"})
+        if online and "CHRG" in raw_status:
             # Charger voltage is not open-circuit battery voltage, so the
             # voltage model invents a high SoC and runtime while recharging.
             # The UPS charge counter is the only direct estimate available in
             # this state; runtime becomes meaningful again after mains loss.
             charge_percent = observation.battery_pct
             runtime_seconds = None
-        elif "OL" in raw_status:
-            # Plain OL means charging has completed; avoid turning harmless
-            # float-voltage movement into a fake loss of charge.
-            charge_percent = 100
+        elif online:
+            charge_percent = observation.battery_pct
         metrics: dict[str, object] = {
             "ups.status": publication.virtual_status_token,
             "battery.runtime": runtime_seconds,
@@ -302,6 +344,8 @@ class VirtualUpsExporter:
                 else publication.virtual_lb_source.value
             ),
             "ups.safety.event_class": publication.event_class.value,
+            "ups.safety.freshness": "fresh",
+            "ups.safety.failure_reason": "none",
         }
         # dummy-ups keeps omitted variables in memory. Publishing an empty
         # value is its protocol for deleting a metric that no longer applies.
@@ -575,10 +619,22 @@ def _fail_safe_payload(reason: str) -> str:
         "ups.status": "OB DISCHRG LB",
         "battery.runtime": 0,
         "battery.charge": 0,
+        "battery.recharge.runtime": 0,
+        "battery.voltage": None,
+        "ups.load": None,
+        "input.voltage": None,
+        "battery.load_sag.coefficient_v_per_load_percent": "none",
+        "ups.raw.status": "none",
+        "ups.raw.lb_observed": "none",
+        "ups.safety.lb_source": "telemetry_loss",
+        "ups.safety.event_class": "none",
         "ups.safety.freshness": "stale_failed",
         "ups.safety.failure_reason": reason,
     }
-    return "".join(f"{key}: {_nut_value(value)}\n" for key, value in metrics.items())
+    return "".join(
+        f"{key}: {_nut_value(value) if value is not None else ''}\n"
+        for key, value in metrics.items()
+    )
 
 
 def _existing_file_age_s(path: Path) -> float | None:

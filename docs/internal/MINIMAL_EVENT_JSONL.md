@@ -23,6 +23,8 @@ learning result belongs in this stream. The writer records outage/test/recharge 
 120 seconds of available context around an episode; it does not continuously append every online
 poll.
 
-`history.jsonl` is separate derived state containing compact episode summaries, IR
-observations, and model-update receipts. CLI summaries must not overwrite or masquerade as raw
+`history.jsonl` contains compact episode summaries, IR observations, model-update receipts,
+and durable command attempts. A command attempt is `{"kind":"self_test_attempt","at":"<UTC>"}`;
+it is recorded before dispatch and does not prove that a test or discharge occurred.
+CLI summaries must not overwrite or masquerade as raw
 telemetry. `scripts/blackout-history.py` reads both files.
