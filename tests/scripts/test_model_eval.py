@@ -8,6 +8,7 @@ from scripts import model_eval
 from src.adapters.minimal_event_file import encode, sample
 from src.adapters.model_state_schema import canonical_json, fresh_target_state
 from src.battery_math.lut import LutPoint
+from src.battery_math.peukert import PeukertParameters, runtime_minutes
 from src.domain.values import FrozenModelSnapshot
 
 
@@ -23,6 +24,91 @@ def test_project_uses_load_compensated_voltage_and_peukert() -> None:
     )
     # One amp equals the 20-hour rated current: five minutes uses 1/240 of capacity.
     assert model_eval.project(12.8, 10.0, 0.02, snapshot) == pytest.approx(12.8 - 2.0 / 240.0)
+
+
+def _load_pair(loads: tuple[float, float, float, float, float]) -> model_eval.Pair:
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    rows = tuple(
+        sample(
+            (start + timedelta(seconds=second)).isoformat().replace("+00:00", "Z"),
+            voltage,
+            80.0,
+            1000.0,
+            load,
+            0.0,
+            230.0,
+            "OB",
+        )
+        for second, voltage, load in zip(
+            (0, 60, 90, 180, 360), (12.8, 12.8, 12.8, 12.8, 12.0), loads, strict=True
+        )
+    )
+    return model_eval.Pair(start, start + timedelta(seconds=370), rows[1], rows[-1], rows)
+
+
+def _snapshot() -> FrozenModelSnapshot:
+    return FrozenModelSnapshot(
+        rated_capacity_ah=20.0,
+        nominal_voltage_v=12.0,
+        nominal_power_watts=120.0,
+        peukert_exponent=1.2,
+        ir_k_v_per_pp=0.02,
+        ir_reference_load_percent=0.0,
+        lut=(LutPoint(14.0, 1.0), LutPoint(12.0, 0.0)),
+    )
+
+
+def test_replay_integrates_left_load_over_unequal_intervals_and_uses_target_sag() -> None:
+    snapshot = _snapshot()
+    pair = _load_pair((10.0, 10.0, 20.0, 40.0, 30.0))
+    parameters = PeukertParameters(20.0, 1.2, 12.0, 120.0)
+    used = sum(
+        seconds / 60 / runtime_minutes(1.0, load, parameters)
+        for seconds, load in ((30, 10.0), (90, 20.0), (180, 40.0))
+    )
+    expected_voltage = 12.0 + 2.0 * (0.5 - used) - 0.02 * 30.0
+    assert model_eval._errors(pair, snapshot, 0.02, "replay") == pytest.approx(
+        abs(expected_voltage - 12.0)
+    )
+
+
+def test_causal_forecast_does_not_use_future_load() -> None:
+    snapshot = _snapshot()
+    original = _load_pair((10.0, 10.0, 20.0, 40.0, 30.0))
+    changed_future = _load_pair((10.0, 10.0, 80.0, 70.0, 90.0))
+    assert model_eval._errors(original, snapshot, 0.02, "causal") == pytest.approx(
+        model_eval._errors(changed_future, snapshot, 0.02, "causal")
+    )
+
+
+def test_causal_uses_first_minute_load_even_when_origin_load_changes() -> None:
+    snapshot = _snapshot()
+    pair = _load_pair((10.0, 30.0, 80.0, 70.0, 90.0))
+    intermediate = {**pair.samples[0], "at": "2026-01-01T00:00:10Z", "load_pct": 20.0}
+    pair = model_eval.Pair(
+        pair.start,
+        pair.end,
+        pair.origin,
+        pair.target,
+        (pair.samples[0], intermediate, *pair.samples[1:]),
+    )
+    parameters = PeukertParameters(20.0, 1.2, 12.0, 120.0)
+    used = 5.0 * (
+        10 / 60 / runtime_minutes(1.0, 10.0, parameters)
+        + 50 / 60 / runtime_minutes(1.0, 20.0, parameters)
+    )
+    expected_voltage = 12.0 + 2.0 * (0.7 - used) - 0.02 * (10 * 10 + 50 * 20) / 60
+    assert model_eval._errors(pair, snapshot, 0.02, "causal") == pytest.approx(
+        abs(expected_voltage - 12.0)
+    )
+
+
+def test_all_load_modes_match_for_constant_load() -> None:
+    pair = _load_pair((20.0, 20.0, 20.0, 20.0, 20.0))
+    snapshot = _snapshot()
+    constant = model_eval._errors(pair, snapshot, 0.02, "constant")
+    assert model_eval._errors(pair, snapshot, 0.02, "causal") == pytest.approx(constant)
+    assert model_eval._errors(pair, snapshot, 0.02, "replay") == pytest.approx(constant)
 
 
 def _write_state(path: Path, episodes: list[tuple[str, list[tuple[int, float]], bool]]) -> None:
@@ -61,24 +147,31 @@ def test_held_out_target_does_not_affect_its_fitted_coefficient(tmp_path: Path) 
     _write_state(tmp_path, episodes)
     second = model_eval.evaluate(tmp_path)
 
-    first_event = next(line for line in first.splitlines() if line.startswith("2026-01-02"))
-    second_event = next(line for line in second.splitlines() if line.startswith("2026-01-02"))
+    def constant_event(report: str) -> tuple[str, str]:
+        lines = report.splitlines()
+        index = next(i for i, line in enumerate(lines) if line.startswith("2026-01-02"))
+        return lines[index], lines[index + 1]
+
+    first_context, first_event = constant_event(first)
+    second_context, second_event = constant_event(second)
     assert " k=0.005 " in first_event
     assert " k=0.005 " in second_event
-    assert first_event != second_event
+    assert first_context != second_context
     assert "training only" in first
     assert "Common held-out events: 1" in first
-    assert "elapsed=300s" in first_event
+    assert "elapsed=300s" in first_context
 
     episodes[0] = ("2026-01-01", _points(12.36), True)
     _write_state(tmp_path, episodes)
     retrained = model_eval.evaluate(tmp_path)
-    retrained_event = next(line for line in retrained.splitlines() if line.startswith("2026-01-02"))
+    _, retrained_event = constant_event(retrained)
     assert " k=0.030 " in retrained_event
     fitted_error = retrained_event.split(" fitted=")[1].split()[0]
     previous_error = second_event.split(" fitted=")[1].split()[0]
     assert fitted_error != previous_error
-    aggregate = next(line for line in retrained.splitlines() if line.startswith("Common held-out"))
+    lines = retrained.splitlines()
+    aggregate_index = next(i for i, line in enumerate(lines) if line.startswith("Common held-out"))
+    aggregate = lines[aggregate_index + 1]
     assert aggregate.split(" fitted=")[1].split()[0] == fitted_error
 
 
