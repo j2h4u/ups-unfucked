@@ -1,6 +1,10 @@
 default:
     @just --list
 
+# Read-only retrospective five-minute voltage evaluation.
+model-eval state_dir="":
+    uv run python -m scripts.model_eval {{ if state_dir == "" { "" } else { quote(state_dir) } }}
+
 # Mirror CI (.github/workflows/ci.yml) exactly — green here ⟺ green in CI. Run before every push.
 # (CI also runs the test job across the 3.13 + 3.14 matrix; locally it's whatever uv resolves.)
 check: fmt-check lint source-spans architecture typecheck deadcode test-quality
