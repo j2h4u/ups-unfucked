@@ -72,7 +72,7 @@ class RuntimeFeedback:
             return
         if not self._eligible(episode):
             return
-        plan = self._plan(episode)
+        plan = self._plan(episode, kind)
         if plan is None:
             return
         if plan.observation is not None:
@@ -114,15 +114,26 @@ class RuntimeFeedback:
             return False
         return True
 
-    def _plan(self, episode: Sequence[Mapping[str, object]]) -> FeedbackPlan | None:
+    def _plan(
+        self, episode: Sequence[Mapping[str, object]], kind: BlackoutKind | None
+    ) -> FeedbackPlan | None:
         evidence = FeedbackEvidence(self._kinds, self._attempts, self._records, self._observations)
         plan = plan_ir_feedback(
-            episode, evidence, self._model.current_snapshot(), QUICK_SELF_TEST_ATTRIBUTION_WINDOW_S
+            episode,
+            evidence,
+            self._model.current_snapshot(),
+            QUICK_SELF_TEST_ATTRIBUTION_WINDOW_S,
+            provenance_confirmed=kind == BlackoutKind.BLACKOUT_REAL,
         )
         if plan == "ambiguous_attempt":
             _LOG.warning(
                 "feedback excluded: self-test attempt provenance is unresolved at %s",
                 event_start(episode),
+            )
+            return None
+        if plan == "unresolved_provenance":
+            _LOG.warning(
+                "feedback excluded: outage provenance is unresolved at %s", event_start(episode)
             )
             return None
         return plan

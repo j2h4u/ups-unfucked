@@ -24,11 +24,13 @@ class NutTelemetry:
 
     def read(self) -> PhysicalObservation:
         """Read one reply from NUT."""
+        started_ns = self._monotonic_clock_ns()
         values = self._client.get_ups_vars()
         return observation_from_nut_reply(
             values,
             wall_time_utc=self._wall_clock(),
             monotonic_ns=self._monotonic_clock_ns(),
+            acquisition_start_ns=started_ns,
         )
 
 
@@ -37,10 +39,12 @@ def observation_from_nut_reply(
     *,
     wall_time_utc: datetime,
     monotonic_ns: int,
+    acquisition_start_ns: int | None = None,
 ) -> PhysicalObservation:
     """Build a physical-only value without inserting derived fallbacks."""
     return PhysicalObservation(
         monotonic_ns=monotonic_ns,
+        acquisition_start_ns=acquisition_start_ns,
         wall_time_utc=wall_time_utc,
         raw_status=_string_or_empty(values.get("ups.status")),
         battery_voltage_v=_finite_float(values.get("battery.voltage")),

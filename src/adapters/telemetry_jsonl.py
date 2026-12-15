@@ -12,7 +12,7 @@ from src.adapters.battery_history import (
     BatteryHistory,
     canonical_timestamp,
 )
-from src.adapters.jsonl_errors import EventCorruptionError
+from src.adapters.jsonl_errors import EventCorruptionError, UncertainTelemetryAppend
 from src.adapters.minimal_event_file import (
     MinimalEvent,
     TelemetrySample,
@@ -21,7 +21,8 @@ from src.adapters.minimal_event_file import (
 )
 from src.adapters.minimal_event_file import read as _read
 from src.application.episode_tracker import EpisodeUpdate
-from src.domain.values import PRE_DISCHARGE_WINDOW_SECONDS, BlackoutKind
+from src.application.errors import UncertainAppendError
+from src.domain.values import PRE_DISCHARGE_WINDOW_SECONDS, BlackoutKind, confirmed_outage
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +79,10 @@ class TelemetryJsonlWriter:
 
     def persist_rows(self, update: EpisodeUpdate) -> None:
         if update.rows:
-            append_many(self._path, update.rows)
+            try:
+                append_many(self._path, update.rows)
+            except UncertainTelemetryAppend as error:
+                raise UncertainAppendError(str(error)) from error
 
     def persist_summary(self, update: EpisodeUpdate) -> None:
         if update.completed is not None:
@@ -99,7 +103,7 @@ class TelemetryJsonlWriter:
             if any(at >= start_at for at in episode_starts):
                 continue
             if not any(
-                "OB" in row["status"].split() and row["input_v"] == 0 for row in records[start:end]
+                confirmed_outage(row["status"], row["input_v"]) for row in records[start:end]
             ):
                 logger.warning("Cannot recover episode %s: origin is unknown", start_at)
                 continue

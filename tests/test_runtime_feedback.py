@@ -97,3 +97,26 @@ def test_gap_after_observation_prevents_model_update(tmp_path, monkeypatch, capl
     assert len(writer.ir_observations()) == 3
     assert model.apply_calls == []
     assert "assessment incomplete: storage evidence has a gap" in caplog.text
+
+
+def test_replay_does_not_learn_unproven_battery_episode(tmp_path, caplog):
+    writer = TelemetryJsonlWriter(tmp_path)
+    episode = _episode(0)
+    for row in episode:
+        if "OB" in str(row.get("status", "")).split():
+            row["input_v"] = 230.0
+    feedback = RuntimeFeedback(writer, _Model(), episode)
+    feedback.replay()
+    assert writer.ir_observations() == []
+    assert "outage provenance is unresolved" in caplog.text
+
+
+def test_live_confirmed_episode_keeps_existing_eligibility(tmp_path):
+    writer = TelemetryJsonlWriter(tmp_path)
+    episode = _episode(0)
+    for row in episode:
+        if "OB" in str(row.get("status", "")).split():
+            row["input_v"] = 230.0
+    feedback = RuntimeFeedback(writer, _Model(), ())
+    feedback.completed(episode, BlackoutKind.BLACKOUT_REAL)
+    assert len(writer.ir_observations()) == 1

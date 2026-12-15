@@ -9,7 +9,13 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 
-from src.domain.values import PRE_DISCHARGE_WINDOW_SECONDS, BlackoutKind, PhysicalObservation
+from src.domain.recharge import recharge_eligible
+from src.domain.values import (
+    PRE_DISCHARGE_WINDOW_SECONDS,
+    BlackoutKind,
+    PhysicalObservation,
+    confirmed_outage,
+)
 
 
 class EpisodePhase(Enum):
@@ -64,7 +70,10 @@ class EpisodeTracker:
         row = _sample(observation)
         if self.phase is EpisodePhase.DISCHARGE:
             self._active.append(row)
-            if kind == BlackoutKind.BLACKOUT_REAL:
+            hard_ob = confirmed_outage(observation.raw_status, observation.input_voltage_v)
+            if kind == BlackoutKind.BLACKOUT_REAL and (
+                self._kind != BlackoutKind.UNKNOWN or hard_ob
+            ):
                 self._kind = kind
             return EpisodeUpdate((row,))
         context = {_time(item): item for item in self._recent}
@@ -141,7 +150,14 @@ class EpisodeTracker:
                 context -= 1
             self._restore_recent(records[context:start])
             self._active = [dict(row) for row in records[context:]]
-            self._kind = BlackoutKind.BLACKOUT_REAL
+            self._kind = (
+                BlackoutKind.BLACKOUT_REAL
+                if any(
+                    confirmed_outage(row.get("status"), row.get("input_v"))
+                    for row in records[start:]
+                )
+                else BlackoutKind.UNKNOWN
+            )
             self._phase = EpisodePhase.DISCHARGE
         elif _online(records[-1].get("status")):
             self._restore_online(records)
@@ -152,11 +168,12 @@ class EpisodeTracker:
         if last is None or not _charging(last.raw_status) or not _below_full(last):
             return
         self._phase = EpisodePhase.RECHARGE
+        if not recharge_eligible(last):
+            return
         start = len(records) - 1
         while (
             start > 0
-            and _charging(records[start - 1].get("status"))
-            and _row_below_full(records[start - 1])
+            and recharge_eligible(_from_row(records[start - 1]))
             and _parse_time(str(records[start]["at"])) - _parse_time(str(records[start - 1]["at"]))
             == timedelta(seconds=1)
         ):
@@ -244,11 +261,6 @@ def _online(status: object) -> bool:
 
 def _charging(status: object) -> bool:
     return _online(status) and "CHRG" in str(status).split()
-
-
-def _row_below_full(row: Mapping[str, object]) -> bool:
-    value = _number(row.get("battery_pct"))
-    return value is not None and value < 100.0
 
 
 def _below_full(observation: PhysicalObservation) -> bool:

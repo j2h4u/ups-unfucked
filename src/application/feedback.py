@@ -12,7 +12,7 @@ from src.domain.model_feedback import (
     propose_ir_cohort_feedback,
 )
 from src.domain.time import utc_second
-from src.domain.values import FrozenModelSnapshot
+from src.domain.values import FrozenModelSnapshot, confirmed_outage
 
 # Covers the 10-second command timeout and two seconds of polling margin.
 QUICK_SELF_TEST_ATTRIBUTION_WINDOW_S = 12.0
@@ -38,7 +38,9 @@ def plan_ir_feedback(
     evidence: FeedbackEvidence,
     snapshot: FrozenModelSnapshot,
     attribution_window_s: float,
-) -> FeedbackPlan | Literal["ambiguous_attempt"] | None:
+    *,
+    provenance_confirmed: bool = False,
+) -> FeedbackPlan | Literal["ambiguous_attempt", "unresolved_provenance"] | None:
     """Plan feedback from the current in-memory evidence, without effects."""
     raw_event_at = event_start(episode)
     if raw_event_at is None:
@@ -49,6 +51,12 @@ def plan_ir_feedback(
         return None
     if ambiguous_attempt(event_at, evidence.attempts, evidence.records, attribution_window_s):
         return "ambiguous_attempt"
+    if (
+        not provenance_confirmed
+        and kind != "blackout"
+        and not any(confirmed_outage(row.get("status"), row.get("input_v")) for row in episode)
+    ):
+        return "unresolved_provenance"
     observation = None
     if kind != "ir_observation":
         observation = extract_ir_observation(episode, event_at=event_at)

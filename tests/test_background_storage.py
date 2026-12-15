@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 import src.runtime_repository as runtime_repository
 from src.adapters.telemetry_jsonl import TelemetryJsonlWriter
+from src.application.errors import UncertainAppendError
 from src.domain.values import BlackoutKind
 from src.monitor_config import Config
 from src.runtime_repository import RuntimeRepository
@@ -146,3 +147,77 @@ def test_stop_timeout_defers_model_close_until_worker_drains(tmp_path, monkeypat
         release.set()
     assert closed.wait(2)
     assert seen == ["2026-08-22T00:00:00Z", "2026-08-22T00:00:01Z", "close"]
+
+
+def test_stop_retries_failed_raw_without_running_callback(tmp_path, monkeypatch) -> None:
+    failed = threading.Event()
+    calls = []
+    original = TelemetryJsonlWriter.persist_rows
+
+    def persist(writer, update):
+        if update.rows and update.rows[-1]["status"].startswith("OL"):
+            calls.append(1)
+        if len(calls) == 1:
+            failed.set()
+            raise OSError("temporary")
+        original(writer, update)
+
+    monkeypatch.setattr(TelemetryJsonlWriter, "persist_rows", persist)
+    monkeypatch.setattr(runtime_repository, "_RETRY_SECONDS", 0.01)
+    worker = _repository(tmp_path, on_error=Mock(), close=Mock())
+    callback = Mock()
+    worker.set_self_test_callback(callback)
+    worker.start()
+    _wait_ready(worker)
+    _submit(worker, 0)
+    worker.observe(_observation("OL", 90.0, wall_offset_sec=1), BlackoutKind.ONLINE, 1, True)
+    assert failed.wait(2)
+    worker.stop()
+    assert len(calls) == 2
+    assert len(TelemetryJsonlWriter(tmp_path).restore_records()) == 2
+    assert callback.call_count <= 1
+
+
+def test_uncertain_raw_append_stops_worker_and_rejects_next_sample(tmp_path, monkeypatch) -> None:
+    closed = threading.Event()
+    errors = Mock()
+    persist = Mock(side_effect=UncertainAppendError("rollback failed"))
+    monkeypatch.setattr(TelemetryJsonlWriter, "persist_rows", persist)
+    worker = _repository(tmp_path, on_error=errors, close=closed.set)
+    worker.start()
+    _wait_ready(worker)
+    _submit(worker, 0)
+    assert closed.wait(2)
+    _submit(worker, 1)
+    assert worker.skipped == 1
+    assert not worker.learning_allowed
+    assert persist.call_count == 1
+    assert any("uncertain" in call.args[0] for call in errors.call_args_list)
+    assert "worker stopped" in errors.call_args.args[0]
+
+
+def test_stop_recovers_summary_when_raw_queue_is_empty(tmp_path, monkeypatch) -> None:
+    failed = threading.Event()
+    original = TelemetryJsonlWriter.persist_summary
+    attempts = []
+
+    def persist(writer, update):
+        attempts.append(1)
+        if len(attempts) == 1:
+            failed.set()
+            raise OSError("temporary")
+        original(writer, update)
+
+    monkeypatch.setattr(TelemetryJsonlWriter, "persist_summary", persist)
+    monkeypatch.setattr(runtime_repository, "_RETRY_SECONDS", 0.01)
+    errors = Mock()
+    worker = _repository(tmp_path, on_error=errors, close=Mock())
+    worker.start()
+    _wait_ready(worker)
+    _submit(worker, 0)
+    worker.observe(_observation("OL", 90.0, wall_offset_sec=1), BlackoutKind.ONLINE, 1, True)
+    assert failed.wait(2)
+    worker.stop()
+    assert len(attempts) == 2
+    assert TelemetryJsonlWriter(tmp_path).event_kinds()
+    assert not any("assessment incomplete" in call.args[0] for call in errors.call_args_list)

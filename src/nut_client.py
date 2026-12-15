@@ -9,7 +9,6 @@ import logging
 import re
 import socket
 import time
-from contextlib import contextmanager
 from typing import Protocol
 
 logger = logging.getLogger("ups-battery-monitor")
@@ -59,15 +58,6 @@ class NUTClient:
         self.timeout = timeout
         self.ups_name = ups_name
         _validate_nut_identifier(ups_name, "ups_name")
-        self.sock: socket.socket | None = None
-
-    def _close_socket(self):
-        """Close socket, swallowing I/O errors."""
-        try:
-            if self.sock:
-                self.sock.close()
-        except OSError as e:
-            logger.debug(f"Socket close error (ignored): {e}")
 
     @staticmethod
     def _parse_var_line(line):
@@ -88,24 +78,16 @@ class NUTClient:
             value = raw_value
         return var_name, value
 
-    def connect(self):
-        """Establish TCP connection to NUT upsd (called by _socket_session context manager)."""
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.settimeout(self.timeout)
-        self.sock.connect(("127.0.0.1" if self.host == "localhost" else self.host, self.port))
-
-    @contextmanager
-    def _socket_session(self):
-        """Connect, yield, close — handles cleanup on success and error."""
-        self.connect()
-        try:
-            yield
-        finally:
-            self._close_socket()
+    @staticmethod
+    def _set_remaining_timeout(sock, deadline):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout("LIST VAR response deadline exceeded")
+        sock.settimeout(remaining)
 
     _MAX_RECV_BYTES = 64 * 1024  # 64 KB — NUT LIST VAR is typically ~1 KB
 
-    def _recv_until(self, delimiter):
+    def _recv_until(self, sock, delimiter, deadline):
         """
         Read from socket until delimiter string is found in response.
 
@@ -121,13 +103,11 @@ class NUTClient:
         Raises:
             socket.timeout: If wall-clock deadline exceeded or individual recv times out
         """
-        assert self.sock is not None
         buf = b""
-        deadline = time.monotonic() + self.timeout
         while not self._contains_complete_line(buf, delimiter):
-            if time.monotonic() > deadline:
-                raise socket.timeout("LIST VAR response deadline exceeded")
-            chunk = self.sock.recv(4096)
+            self._set_remaining_timeout(sock, deadline)
+            chunk = sock.recv(4096)
+            self._set_remaining_timeout(sock, deadline)
             if not chunk:
                 raise ConnectionError("LIST VAR connection closed before END sentinel")
             buf += chunk
@@ -148,10 +128,14 @@ class NUTClient:
 
     def get_ups_vars(self) -> dict[str, float | str]:
         """Fetch and parse one NUT LIST VAR response."""
-        with self._socket_session():
-            assert self.sock is not None
-            self.sock.sendall(f"LIST VAR {self.ups_name}\n".encode())
-            raw = self._recv_until(f"END LIST VAR {self.ups_name}")
+        deadline = time.monotonic() + self.timeout
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            self._set_remaining_timeout(sock, deadline)
+            sock.connect(("127.0.0.1" if self.host == "localhost" else self.host, self.port))
+            self._set_remaining_timeout(sock, deadline)
+            sock.sendall(f"LIST VAR {self.ups_name}\n".encode())
+            raw = self._recv_until(sock, f"END LIST VAR {self.ups_name}", deadline)
 
             values: dict[str, float | str] = {}
             for line in raw.splitlines():
@@ -161,3 +145,8 @@ class NUTClient:
                 var_name, value = parsed
                 values[var_name] = value
             return values
+        finally:
+            try:
+                sock.close()
+            except OSError as error:
+                logger.debug("Socket close error (ignored): %s", error)

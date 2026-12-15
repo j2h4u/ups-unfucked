@@ -20,3 +20,7 @@ class EventPathError(EventStoreError):
 
 class EventCorruptionError(StoragePortCorruption, EventStoreError):
     """Evidence contains non-tail corruption and science must fail closed."""
+
+
+class UncertainTelemetryAppend(OSError):
+    """The telemetry append rollback could not be confirmed."""

@@ -33,6 +33,10 @@ the process. A storage or feedback failure temporarily suspends learning while r
 An abrupt process or host stop can lose queued data and other not-yet-persisted RAM evidence. On
 orderly stop the worker is given up to five seconds to drain; if it is still busy, model ownership
 remains with that worker until it finishes, but process exit can still lose the remaining backlog.
+Within that window it retries failed raw writes, summaries and feedback assessment; it reports
+unfinished or ambiguous assessment and does not dispatch self-tests while stopping. An uncertain
+raw rollback stops the worker rather than risking a duplicate append. Queue overflow is not
+persisted as a gap boundary, so a restart cannot reliably identify every missing observation.
 These limits protect safety polling, not archival completeness.
 
 The systemd watchdog remains active during a bounded grace after a successful

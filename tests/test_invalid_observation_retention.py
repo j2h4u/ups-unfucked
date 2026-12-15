@@ -8,14 +8,16 @@ import pytest
 from src.monitor import MonitorDaemon, RuntimeDependencies
 from src.monitor_config import Config
 from src.runtime_repository import RuntimeRepository
+from src.virtual_ups_exporter import SafetyPublicationError
 from tests.repository_wait import wait_idle
 from tests.test_runtime_cutover import _Model, _observation, _Publisher, _Telemetry
 
 
-def _fake_daemon(tmp_path, observations, repository):
+def _fake_daemon(tmp_path, observations, repository, *, latch_path=None):
     return MonitorDaemon(
         Config(model_dir=tmp_path),
         RuntimeDependencies(_Telemetry(observations), _Model(), _Publisher(), repository),
+        latch_path=latch_path,
     )
 
 
@@ -52,6 +54,37 @@ def test_invalid_measurement_retains_physical_status_after_failure_handling(tmp_
     assert [call[0] for call in order.mock_calls] == ["failure", "observe"]
     assert writer.observe.call_args.args[0] == observation
     assert writer.observe.call_args.args[3] is False
+
+
+def test_run_preserves_publication_failure_when_invalid_ob_retention_also_fails(tmp_path):
+    observation = replace(_observation("OB", 80.0), battery_voltage_v=None)
+    repository = Mock()
+    repository.observe.side_effect = RuntimeError("retain failed")
+    daemon = _fake_daemon(tmp_path, (observation,), repository)
+    failure = SafetyPublicationError("synthetic write failed")
+    daemon._publisher.handle_poll_failure = Mock(side_effect=failure)
+    daemon._notifier = Mock()
+
+    with pytest.raises(SafetyPublicationError, match="synthetic write failed") as caught:
+        daemon.run()
+
+    assert caught.value is failure
+    assert any("retain failed" in note for note in failure.__notes__)
+    repository.observe.assert_called_once()
+    repository.stop.assert_called_once()
+    assert daemon._notifier.call_args_list == [(("STOPPING=1",), {})]
+
+
+def test_invalid_ob_retention_failure_surfaces_after_successful_failure_handling(tmp_path):
+    observation = replace(_observation("OB", 80.0), battery_voltage_v=None)
+    repository = Mock()
+    repository.observe.side_effect = RuntimeError("retain failed")
+    daemon = _fake_daemon(tmp_path, (observation,), repository)
+    daemon._publisher.handle_poll_failure = Mock()
+
+    with pytest.raises(RuntimeError, match="retain failed"):
+        daemon._run_poll_iteration()
+    repository.observe.assert_called_once()
 
 
 def test_invalid_ob_and_ol_are_written_to_real_journal(tmp_path):
@@ -99,15 +132,11 @@ def test_latch_survives_restart_until_online(tmp_path):
     normal = _observation("OB", 50.0)
     online = _observation("OL", 80.0)
     writer = Mock()
-    first = _fake_daemon(tmp_path, (low,), writer)
-    first._latch_path = path
+    first = _fake_daemon(tmp_path, (low,), writer, latch_path=path)
     assert first.poll_once().calculation.next_latch.virtual_lb
     assert path.exists()
 
-    restarted = _fake_daemon(tmp_path, (normal, online), writer)
-    restarted._latch_path = path
-    restarted._latch = restarted._read_latch()
-    restarted._saved_latch = restarted._latch
+    restarted = _fake_daemon(tmp_path, (normal, online), writer, latch_path=path)
     assert restarted.poll_once().calculation.next_latch.virtual_lb
     assert not restarted.poll_once().calculation.next_latch.virtual_lb
     assert not path.exists()
@@ -116,12 +145,33 @@ def test_latch_survives_restart_until_online(tmp_path):
 def test_latch_write_failure_does_not_prevent_publication(tmp_path, monkeypatch):
     low = replace(_observation("OB", 50.0), battery_voltage_v=10.8)
     writer = Mock()
-    daemon = _fake_daemon(tmp_path, (low,), writer)
-    daemon._latch_path = tmp_path / "ups.dev.latch"
+    daemon = _fake_daemon(tmp_path, (low,), writer, latch_path=tmp_path / "ups.dev.latch")
     monkeypatch.setattr("src.latch_storage._atomic_write_text", Mock(side_effect=OSError("failed")))
 
     assert daemon.poll_once().publication.virtual_status_token == "OB DISCHRG LB"
     assert len(daemon._publisher.publications) == 1
+
+
+def test_uncertain_latch_write_reconciles_even_if_latch_returns_to_old_value(tmp_path, monkeypatch):
+    from src.application.safety import SafetyLatch, VirtualLbSource
+    from src.latch_storage import LatchCheckpoint
+
+    path = tmp_path / "latch"
+    old = SafetyLatch()
+    low = SafetyLatch(True, VirtualLbSource.HARD_FLOOR)
+
+    def visible_then_fail(path, text, **_kwargs):
+        path.write_text(text)
+        raise OSError("directory sync failed")
+
+    monkeypatch.setattr("src.latch_storage._atomic_write_text", visible_then_fail)
+    checkpoint = LatchCheckpoint(path)
+    checkpoint.save_if_changed(low)
+    assert checkpoint.saved is None
+    assert path.exists()
+    checkpoint.save_if_changed(old)
+    assert checkpoint.saved == old
+    assert not path.exists()
 
 
 def test_torn_live_journal_does_not_stop_safety_poll(tmp_path):

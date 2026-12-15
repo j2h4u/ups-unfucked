@@ -394,13 +394,14 @@ def test_pre_event_batch_uses_one_sync(tmp_path: Path, monkeypatch: pytest.Monke
     assert len(_lines(tmp_path)) == 122
 
 
-def test_torn_tail_is_preserved_and_not_joined_to_new_sample(tmp_path: Path) -> None:
+def test_torn_tail_is_preserved_and_not_joined_to_new_sample(tmp_path: Path, caplog) -> None:
     path = tmp_path / "telemetry.jsonl"
     path.write_bytes(b'{"at":')
     writer = _Writer(tmp_path)
     writer.write(_observation("OB", 90.0), BlackoutKind.BLACKOUT_REAL)
     assert len(_lines(tmp_path)) == 1
     assert next(tmp_path.glob("telemetry-torn-*.bin")).read_bytes() == b'{"at":'
+    assert "Incomplete telemetry assessment" in caplog.text
 
 
 def test_batch_sync_failure_rolls_back_for_retry(
@@ -414,12 +415,54 @@ def test_batch_sync_failure_rolls_back_for_retry(
         _observation("OB", 90.0, offset_sec=1), BlackoutKind.BLACKOUT_REAL
     )
     real_fsync = os.fsync
-    monkeypatch.setattr(os, "fsync", lambda fd: (_ for _ in ()).throw(OSError("sync failed")))
-    with pytest.raises(OSError, match="sync failed"):
+    calls = 0
+
+    def fail_once(fd):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OSError("sync failed")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_once)
+    with pytest.raises(OSError, match="sync failed") as failure:
         writer.storage.persist_rows(update)
+    assert type(failure.value) is OSError
     monkeypatch.setattr(os, "fsync", real_fsync)
     writer.storage.persist_rows(update)
     assert len(_lines(tmp_path)) == 2
+
+
+def test_close_failure_after_commit_reports_uncertain_append(tmp_path, monkeypatch):
+    import os
+
+    from src.application.errors import UncertainAppendError
+
+    writer = _Writer(tmp_path)
+    update = writer.tracker.observe(_observation("OB", 90.0), BlackoutKind.BLACKOUT_REAL)
+    close = os.close
+
+    def fail_close(fd):
+        close(fd)
+        raise OSError("close failed")
+
+    monkeypatch.setattr(os, "close", fail_close)
+    with pytest.raises(UncertainAppendError, match="close outcome uncertain"):
+        writer.storage.persist_rows(update)
+    monkeypatch.setattr(os, "close", close)
+    assert len(_lines(tmp_path)) == 1
+
+
+def test_failed_rollback_sync_reports_uncertain_append(tmp_path, monkeypatch):
+    import os
+
+    from src.application.errors import UncertainAppendError
+
+    writer = _Writer(tmp_path)
+    update = writer.tracker.observe(_observation("OB", 90.0), BlackoutKind.BLACKOUT_REAL)
+    monkeypatch.setattr(os, "fsync", lambda fd: (_ for _ in ()).throw(OSError("sync failed")))
+    with pytest.raises(UncertainAppendError, match="rollback uncertain"):
+        writer.storage.persist_rows(update)
 
 
 def test_failed_pre_event_flush_preserves_unwritten_samples_for_retry(
