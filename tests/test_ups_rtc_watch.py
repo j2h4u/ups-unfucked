@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from scripts import ups_rtc_watch as rtc
+from src.virtual_ups_exporter import _fail_safe_payload
 
 
 def test_shutdown_event_requires_trusted_current_fresh_journal_record():
@@ -91,6 +92,12 @@ def test_telemetry_loss_requires_current_exact_status(tmp_path):
     assert not rtc.telemetry_loss(virtual, now + 21)
     os.unlink(virtual)
     assert not rtc.telemetry_loss(virtual, now)
+
+
+def test_watcher_accepts_real_synthetic_exporter_payload(tmp_path):
+    virtual = tmp_path / "virtual"
+    virtual.write_text(_fail_safe_payload("connection failed"))
+    assert rtc.telemetry_loss(virtual, virtual.stat().st_mtime)
 
 
 def test_invalid_marker_fails_closed_and_is_visible(tmp_path, capsys):

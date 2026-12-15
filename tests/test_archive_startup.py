@@ -15,7 +15,7 @@ from src.adapters.minimal_event_file import append, read, sample
 from src.adapters.model_owner import ModelOwner
 from src.adapters.model_state_schema import TargetModelStateError
 from src.application.episode_tracker import EpisodeTracker, _sample
-from src.application.safety import SafetyInputs, calculate_safety, make_safety_publication
+from src.application.safety import SafetyInputs, calculate_safety
 from src.domain.values import BlackoutKind
 from src.monitor_config import Config
 from src.virtual_ups_exporter import PollPublicationContext, VirtualUpsExporter
@@ -38,8 +38,8 @@ def test_invalid_archive_prefix_uses_valid_suffix_for_next_eta(tmp_path, bad_fie
     )
     tracker = EpisodeTracker()
     tracker.restore([_sample(item) for item in (invalid, valid, last)])
-    assert tracker.recharge_start() == replace(valid, monotonic_ns=0)
-    assert tracker.recharge_last() == replace(last, monotonic_ns=0)
+    assert tracker.recharge_start() == _sample(valid)
+    assert tracker.recharge_last() == _sample(last)
     exporter = VirtualUpsExporter(virtual_ups_path=tmp_path / "ups.dev")
     snapshot = _snapshot()
     calculation = calculate_safety(
@@ -50,13 +50,11 @@ def test_invalid_archive_prefix_uses_valid_suffix_for_next_eta(tmp_path, bad_fie
     )
     if archive_first:
         exporter.restore_recharge_start(tracker.recharge_start(), tracker.recharge_last())
-    exporter.stage(PollPublicationContext(live, snapshot, calculation, 1.0))
-    exporter.publish(make_safety_publication(live, calculation))
+    exporter.publish(PollPublicationContext(live, snapshot, calculation, 1.0))
     if not archive_first:
         exporter.restore_recharge_start(tracker.recharge_start(), tracker.recharge_last())
         live = replace(live, wall_time_utc=live.wall_time_utc + timedelta(seconds=1))
-        exporter.stage(PollPublicationContext(live, snapshot, calculation, 1.0))
-        exporter.publish(make_safety_publication(live, calculation))
+        exporter.publish(PollPublicationContext(live, snapshot, calculation, 1.0))
     expected = 44 if archive_first else 66
     assert f"battery.recharge.runtime: {expected}\n" in (tmp_path / "ups.dev").read_text()
 
@@ -137,8 +135,7 @@ def test_delayed_recharge_restore_keeps_only_contiguous_cycle(
     )
 
     def publish(observation):
-        exporter.stage(PollPublicationContext(observation, snapshot, calculation, 1.0))
-        exporter.publish(make_safety_publication(observation, calculation))
+        exporter.publish(PollPublicationContext(observation, snapshot, calculation, 1.0))
 
     if scenario == "early":
         exporter.restore_recharge_start(start, last)
@@ -216,7 +213,7 @@ def test_real_startup_publishes_while_archive_is_loading(tmp_path: Path, monkeyp
     now = [0.0]
     notifications, outputs = [], []
     daemon._monotonic_clock = lambda: now[0]
-    daemon._notifier = notifications.append
+    daemon._notifier = lambda message: notifications.append(message) or True
 
     def sleep(seconds):
         now[0] += seconds

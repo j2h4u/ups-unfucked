@@ -18,7 +18,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from src.application.safety import SafetyInputs, calculate_safety, make_safety_publication
+from src.application.safety import SafetyInputs, calculate_safety
 from src.domain.values import BlackoutKind
 from src.monitor import MonitorDaemon, RuntimeClocks, RuntimeDependencies
 from src.monitor_config import Config
@@ -461,7 +461,9 @@ def test_exporter_loss_recovery_and_expiry_reach_upsmon(
         RuntimeDependencies(Mock(), Mock(), exporter, Mock()),
         clocks=RuntimeClocks(
             monotonic=lambda: now[0],
-            notify=lambda message: heartbeats.append(now[0]) if message == "WATCHDOG=1" else None,
+            notify=lambda message: (
+                (heartbeats.append(now[0]) if message == "WATCHDOG=1" else None) or True
+            ),
         ),
     )
     daemon.start()
@@ -476,8 +478,7 @@ def test_exporter_loss_recovery_and_expiry_reach_upsmon(
     )
 
     def publish_online() -> None:
-        exporter.stage(PollPublicationContext(observation, snapshot, calculation, 1.0))
-        exporter.publish(make_safety_publication(observation, calculation))
+        exporter.publish(PollPublicationContext(observation, snapshot, calculation, 1.0))
 
     publish_online()
     assert daemon._notify_iteration(True, False)

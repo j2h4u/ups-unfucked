@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
+import src.adapters.nut_self_test as nut_self_test
 import src.application.safety as safety
 import src.monitor as monitor
 from src.adapters.nut_telemetry import NutTelemetry
@@ -52,12 +53,12 @@ def test_repository_command_then_two_publications(tmp_path, monkeypatch, mode, a
         assert release.wait(3)
         return "user", "password"
 
-    monkeypatch.setattr(monitor, "_read_nut_command_credentials", credentials)
+    monkeypatch.setattr(nut_self_test, "read_credentials", credentials)
     command = Mock(
         side_effect=OSError("uncertain") if mode == "uncertain" else None,
         return_value=Mock(returncode=0),
     )
-    monkeypatch.setattr(monitor.subprocess, "run", command)
+    monkeypatch.setattr(nut_self_test.subprocess, "run", command)
     online = _observation("OL", 100, monotonic_ns=1_200_000_000_000)
     cal = _observation("CAL", 90, monotonic_ns=int(acquired * 1e9))
     next_cal = _observation("CAL", 89, monotonic_ns=1_202_000_000_000)
@@ -126,7 +127,7 @@ def test_invalid_cal_keeps_raw_evidence_but_not_test_attribution(tmp_path):
 def test_invalid_credentials_cancel_without_sticking_dispatch(tmp_path, monkeypatch, contents):
     path = tmp_path / "upsmon.conf"
     path.write_bytes(contents)
-    monkeypatch.setattr(monitor, "NUT_COMMAND_CONFIG_PATH", path)
+    monkeypatch.setattr(nut_self_test, "NUT_COMMAND_CONFIG_PATH", path)
     daemon = _daemon(tmp_path, ())
     daemon._self_test_dispatch.start(
         lambda: monitor._run_quick_self_test(lambda: daemon._self_test_dispatch.admit(lambda: True))

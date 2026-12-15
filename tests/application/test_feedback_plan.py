@@ -2,14 +2,17 @@ from datetime import datetime, timedelta
 
 import pytest
 
+from src.adapters.telemetry_evidence import evidence_from_row
 from src.application.feedback import FeedbackEvidence, plan_ir_feedback
 from tests.domain.test_model_feedback import _observation, _rows, _snapshot
 
 
 def _plan(episode, *, kinds=None, attempts=(), records=(), observations=()):
     return plan_ir_feedback(
-        episode,
-        FeedbackEvidence(kinds or {}, attempts, records, observations),
+        tuple(evidence_from_row(row) for row in episode),
+        FeedbackEvidence(
+            kinds or {}, attempts, tuple(evidence_from_row(row) for row in records), observations
+        ),
         snapshot=_snapshot(),
         attribution_window_s=12,
     )

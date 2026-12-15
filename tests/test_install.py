@@ -1,5 +1,6 @@
 """Targeted tests for install.sh's private battery-state handling."""
 
+import json
 import shlex
 import subprocess
 from pathlib import Path
@@ -45,6 +46,7 @@ def _run_helper(
     dry_run: bool,
     service_active: bool = False,
     event_log: Path | None = None,
+    fault: str = "",
 ) -> subprocess.CompletedProcess[str]:
     event_path = event_log or home.parent / "events.log"
     command = f"""
@@ -56,6 +58,23 @@ RUN_USER=$(id -un)
 REPO_ROOT={shlex.quote(str(INSTALL.parents[1]))}
 EVENT_LOG={shlex.quote(str(event_path))}
 SERVICE_ACTIVE={"yes" if service_active else "no"}
+FAULT={shlex.quote(fault)}
+trap 'printf "GUARD=%s\\n" "$STATE_INCOMPATIBLE" >&2; exit 99' TERM
+trap 'printf "GUARD=%s\\n" "$STATE_INCOMPATIBLE" >&2' EXIT
+python3() {{
+    if [[ -n "$FAULT" && "$1" == "-c" && "$2" == *atomic_write_model* ]]; then
+        command python3 -c "import os, signal
+from src.adapters import model_state_persistence as files
+def fail(path):
+    if os.environ.get('INSTALL_TEST_FAULT') == 'signal': os.kill(os.getppid(), signal.SIGTERM)
+    raise OSError('injected directory sync failure')
+files.sync_directory = fail
+$2" "${{@:3}}"
+    else
+        command python3 "$@"
+    fi
+}}
+export INSTALL_TEST_FAULT="$FAULT"
 log_error() {{ echo "[ERROR] $*" >&2; }}
 log_ok() {{ echo "[OK] $*"; }}
 log_info() {{ echo "[INFO] $*"; }}
@@ -208,6 +227,58 @@ def test_install_removes_fixed_assumptions_from_current_model(tmp_path):
     assert "STATE_INCOMPATIBLE=yes" in result.stdout
 
 
+@pytest.mark.parametrize("key", ["soh", "lut"])
+def test_install_normalizes_null_legacy_key(tmp_path, key):
+    from src.adapters.model_state_schema import (
+        fresh_target_state,
+        load_target_state,
+        normalize_legacy_state,
+    )
+
+    home = tmp_path / "home"
+    state = home / ".local" / "state" / "ups-battery-monitor"
+    state.mkdir(parents=True)
+    model = state / "model.json"
+    model.write_text(json.dumps({**fresh_target_state(), key: None}))
+    candidate = json.loads(model.read_text())
+    assert normalize_legacy_state(candidate, source=str(model))
+    result = _run_helper(home, dry_run=False)
+    assert result.returncode == 0, result.stderr
+    assert "STATE_INCOMPATIBLE=yes" in result.stdout
+    load_target_state(model)
+
+
+def test_install_rejects_invalid_remainder_without_replacement(tmp_path):
+    home = tmp_path / "home"
+    state = home / ".local" / "state" / "ups-battery-monitor"
+    state.mkdir(parents=True)
+    model = state / "model.json"
+    original = '{"soh":null,"physics":{}}'
+    model.write_text(original)
+    result = _run_helper(home, dry_run=False)
+    assert result.returncode != 0
+    assert model.read_text() == original
+
+
+@pytest.mark.parametrize("fault", ["sync", "signal"])
+def test_install_guards_replacement_before_sync_failure_or_signal(tmp_path, fault):
+    from src.adapters.model_state_schema import fresh_target_state, load_target_state
+
+    home = tmp_path / "home"
+    state = home / ".local" / "state" / "ups-battery-monitor"
+    state.mkdir(parents=True)
+    model = state / "model.json"
+    model.write_text(json.dumps({**fresh_target_state(), "soh": None}))
+    result = _run_helper(home, dry_run=False, fault=fault)
+    assert result.returncode != 0
+    load_target_state(model)
+    assert "GUARD=yes" in result.stderr
+    if fault == "signal":
+        assert result.returncode == 99
+    else:
+        assert "injected directory sync failure" in result.stderr
+
+
 def test_install_stops_active_service_before_mutating_private_state(tmp_path):
     home = tmp_path / "home"
     events = tmp_path / "events.log"
@@ -236,7 +307,8 @@ def test_install_migrates_legacy_state_without_copy_or_backup(tmp_path):
     legacy = home / ".config" / "ups-battery-monitor"
     events = legacy / "events"
     events.mkdir(parents=True)
-    (legacy / "model.json").write_text('{"model":1}\n')
+    model_bytes = '{"physics":{"ir_compensation":{"k_volts_per_percent":0.015}}}\n'
+    (legacy / "model.json").write_text(model_bytes)
     (events / "telemetry.jsonl").write_text('{"at":"old"}\n')
     (events / "history.jsonl").write_text('{"kind":"old"}\n')
     (legacy / "monitor.lock").write_text("")
@@ -245,7 +317,7 @@ def test_install_migrates_legacy_state_without_copy_or_backup(tmp_path):
 
     assert result.returncode == 0, result.stderr
     state = home / ".local" / "state" / "ups-battery-monitor"
-    assert (state / "model.json").read_text() == '{"model":1}\n'
+    assert (state / "model.json").read_text() == model_bytes
     assert (state / "telemetry.jsonl").read_text() == '{"at":"old"}\n'
     assert (state / "history.jsonl").read_text() == '{"kind":"old"}\n'
     assert (state / "monitor.lock").is_file()

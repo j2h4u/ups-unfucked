@@ -8,8 +8,11 @@ import pytest
 
 import src.adapters.minimal_event_file as minimal_event_file
 import src.adapters.telemetry_jsonl as telemetry_jsonl
+from src.adapters.telemetry_evidence import evidence_from_row, evidence_row
 from src.adapters.telemetry_jsonl import TelemetryJsonlWriter
 from src.application.episode_tracker import EpisodePhase, EpisodeTracker
+from src.application.feedback import closed_episodes, learning_evidence
+from src.domain.model_feedback import extract_ir_observation
 from src.domain.values import BlackoutKind, PhysicalObservation
 
 
@@ -33,13 +36,42 @@ def _lines(root: Path) -> list[dict[str, object]]:
     return [json.loads(line) for line in (root / "telemetry.jsonl").read_text().splitlines()]
 
 
+def test_replay_preserves_old_fractional_timestamp_nulls_and_bytes(tmp_path: Path) -> None:
+    path = tmp_path / "telemetry.jsonl"
+    original = (
+        b'{"at":"2026-01-01T00:00:00.125Z","battery_v":null,"battery_pct":null,'
+        b'"runtime_s":null,"load_pct":null,"input_v":0,"output_v":null,"status":"OB"}\n'
+    )
+    path.write_bytes(original)
+    writer = TelemetryJsonlWriter(tmp_path)
+    evidence = evidence_from_row(writer.restore_records()[0])
+    assert evidence.timestamp == "2026-01-01T00:00:00.125Z"
+    assert evidence.battery_voltage_v is None
+    assert evidence_row(evidence)["input_v"] == 0
+    assert path.read_bytes() == original
+    assert not hasattr(evidence, "monotonic_ns")
+
+
+def test_neutral_sample_bridges_replay_but_not_repair_or_ir() -> None:
+    rows = tuple(
+        _sample(_observation(status, 80.0, offset_sec=index))
+        for index, status in enumerate(("OB", "UNKNOWN", "OL"))
+    )
+    evidence = tuple(evidence_from_row(row) for row in rows)
+    assert len(closed_episodes(evidence)) == 1
+    assert telemetry_jsonl._closed_episodes(rows) == []
+    assert extract_ir_observation(learning_evidence(evidence)) is None
+
+
 class _Writer:
     """Exercise the tracker and persistence together without a worker thread."""
 
     def __init__(self, path: Path, *, silent_window_sec: float | None = None) -> None:
         self.storage = TelemetryJsonlWriter(path)
         self.tracker = EpisodeTracker(silent_window_sec=silent_window_sec)
-        self.tracker.restore(self.storage.restore_records())
+        self.tracker.restore(
+            tuple(evidence_from_row(row) for row in self.storage.restore_records())
+        )
         self.completed = deque()
 
     def write(self, observation: PhysicalObservation, kind: BlackoutKind) -> bool:
@@ -80,9 +112,9 @@ def test_memory_tracker_closes_episode_without_waiting_for_storage() -> None:
     assert tracker.phase is EpisodePhase.DISCHARGE
     closed = tracker.observe(_observation("OL CHRG", 80, offset_sec=2), BlackoutKind.ONLINE)
     assert tracker.phase is EpisodePhase.RECHARGE
-    assert [row["status"] for row in event.rows] == ["OL", "OB"]
+    assert [row.raw_status for row in event.rows] == ["OL", "OB"]
     assert closed.completed is not None
-    assert [row["status"] for row in closed.completed] == ["OL", "OB", "OL CHRG"]
+    assert [row.raw_status for row in closed.completed] == ["OL", "OB", "OL CHRG"]
     assert tracker.observe(_observation("OL CHRG", 81, offset_sec=3), BlackoutKind.ONLINE).rows
     tracker.observe(_observation("OL", 100, offset_sec=4), BlackoutKind.ONLINE)
     assert tracker.phase is EpisodePhase.POST_FULL
@@ -167,7 +199,9 @@ def test_corrupt_history_does_not_block_raw_restore_or_later_raw_writes(tmp_path
     tracker = EpisodeTracker()
     initial = tracker.observe(_observation("OB", 90), BlackoutKind.BLACKOUT_REAL)
     terminal = tracker.observe(_observation("OL", 95, offset_sec=1), BlackoutKind.ONLINE)
-    minimal_event_file.append_many(tmp_path / "telemetry.jsonl", (*initial.rows, *terminal.rows))
+    minimal_event_file.append_many(
+        tmp_path / "telemetry.jsonl", (evidence_row(row) for row in (*initial.rows, *terminal.rows))
+    )
     history = tmp_path / "history.jsonl"
     history.write_text("invalid\n")
     writer = TelemetryJsonlWriter(tmp_path)
@@ -214,7 +248,7 @@ def test_writer_records_blackout_recharge_and_one_terminal_sample(tmp_path: Path
     assert rows[-1]["battery_pct"] == 100.0
     completed = writer.take_completed_episode()
     assert completed is not None
-    assert completed[-1]["status"] == "OL CHRG"
+    assert completed[-1].raw_status == "OL CHRG"
     assert writer.take_completed_episode() is None
 
 
@@ -505,7 +539,7 @@ def test_rebooted_writer_closes_old_ob_tail_on_full_online_observation(tmp_path:
     assert [row["status"] for row in rows] == ["OB DISCHRG", "OL"]
     completed = rebooted.take_completed_episode()
     assert completed is not None
-    assert [row["status"] for row in completed] == ["OB DISCHRG", "OL"]
+    assert [row.raw_status for row in completed] == ["OB DISCHRG", "OL"]
     assert rebooted.take_completed_episode() is None
 
 

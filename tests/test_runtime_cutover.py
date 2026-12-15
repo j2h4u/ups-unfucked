@@ -10,12 +10,14 @@ from unittest.mock import Mock
 
 import pytest
 
+import src.adapters.nut_self_test as nut_self_test
 import src.application.feedback as feedback_plan
 import src.monitor as monitor
 import src.runtime_repository as runtime_repository
 from src.adapters.minimal_event_file import sample
+from src.adapters.telemetry_evidence import evidence_from_row
 from src.adapters.telemetry_jsonl import TelemetryJsonlWriter
-from src.application.safety import SafetyPublication
+from src.application.safety import SafetyPublication, make_safety_publication
 from src.battery_math.lut import LutPoint
 from src.domain.model_feedback import IRObservation, ModelFeedbackProposal
 from src.domain.values import BlackoutKind, FrozenModelSnapshot, PhysicalObservation
@@ -23,6 +25,7 @@ from src.monitor import MonitorDaemon, RuntimeDependencies
 from src.monitor_config import Config
 from src.runtime_feedback import RuntimeFeedback
 from src.runtime_repository import RuntimeRepository
+from src.virtual_ups_exporter import PollPublicationContext
 from tests.repository_wait import wait_idle
 
 
@@ -56,6 +59,24 @@ class _Model:
 
     def last_feedback(self) -> dict[str, object] | None:
         return self.receipt
+
+    def apply_ir_feedback(self, proposal, event_at: str) -> bool:
+        return bool(
+            self.apply_feedback(
+                ir_k=proposal.to_value,
+                event_receipt={
+                    "event_at": event_at,
+                    "evidence_at": proposal.evidence_at,
+                    "reason": proposal.reason,
+                    "field_metadata": {
+                        "physics.ir_compensation.k_volts_per_percent": {
+                            "evidence_at": proposal.evidence_at,
+                            "reason": proposal.reason,
+                        }
+                    },
+                },
+            )
+        )
 
     def apply_feedback(
         self,
@@ -95,11 +116,10 @@ class _Publisher:
         self.publications: list[SafetyPublication] = []
         self.channels: list[tuple[str, BaseException | str]] = []
 
-    def stage(self, _context: object) -> None:
-        return None
-
-    def publish(self, publication: SafetyPublication) -> None:
+    def publish(self, context: PollPublicationContext) -> SafetyPublication:
+        publication = make_safety_publication(context.observation, context.calculation)
         self.publications.append(publication)
+        return publication
 
     def record_channel_error(self, channel: str, error: BaseException | str) -> None:
         self.channels.append((channel, error))
@@ -219,7 +239,19 @@ def test_poll_recovery_is_logged_once_after_repeated_failures(tmp_path: Path, ca
         (True, True),
         (True, True),
     ]
-    messages = [record.message for record in caplog.records]
+    from scripts.ups_usb_watch import edge
+
+    formatted = (logging.Formatter("%(levelname)s - %(message)s").format(r) for r in caplog.records)
+    assert [event for line in formatted if (event := edge(line))] == [
+        "recovery",
+        "loss",
+        "loss",
+        "recovery",
+    ]
+    messages = [
+        record.message.removeprefix("UPS_POLL_EDGE=recovery ").removeprefix("UPS_POLL_EDGE=loss ")
+        for record in caplog.records
+    ]
     assert messages.count("Safety poll ready") == 1
     assert sum(message.startswith("Safety poll unavailable:") for message in messages) == 2
     assert messages.count("Safety poll recovered") == 1
@@ -246,7 +278,10 @@ def test_first_poll_failure_logs_recovery_without_ready(tmp_path: Path, caplog) 
         (True, True),
         (True, True),
     ]
-    messages = [record.message for record in caplog.records]
+    messages = [
+        record.message.removeprefix("UPS_POLL_EDGE=recovery ").removeprefix("UPS_POLL_EDGE=loss ")
+        for record in caplog.records
+    ]
     assert "Safety poll ready" not in messages
     assert messages.count("Safety poll recovered") == 1
 
@@ -332,12 +367,12 @@ def test_attempt_after_restart_requires_online_evidence_before_learning() -> Non
     event = "2026-08-22T00:01:00Z"
     assert feedback_plan.ambiguous_attempt(event, attempts, (), 12)
     assert not feedback_plan.ambiguous_attempt(
-        event, attempts, ({"at": "2026-08-22T00:00:30Z", "status": "OL"},), 12
+        event, attempts, (evidence_from_row({"at": "2026-08-22T00:00:30Z", "status": "OL"}),), 12
     )
     assert feedback_plan.ambiguous_attempt(
         "2026-08-22T00:00:10Z",
         attempts,
-        ({"at": "2026-08-22T00:00:05Z", "status": "OL"},),
+        (evidence_from_row({"at": "2026-08-22T00:00:05Z", "status": "OL"}),),
         12,
     )
 
@@ -470,7 +505,7 @@ def test_three_consistent_observations_use_one_atomic_feedback_write(
             ),
             sample(f"2026-08-22T00:00:1{index}Z", 12.3, 90.0, 599.0, 20.0, 230.0, 230.0, "OL CHRG"),
         )
-        feedback.completed(episode, BlackoutKind.BLACKOUT_REAL)
+        feedback.completed(tuple(map(evidence_from_row, episode)), BlackoutKind.BLACKOUT_REAL)
 
     assert model.apply_calls[0]["ir_k"] == pytest.approx(0.023)
     assert len(model.apply_calls) == 1
@@ -490,7 +525,7 @@ def test_conflicting_observations_write_no_model_or_audit(tmp_path: Path, monkey
     )
     monkeypatch.setattr(feedback_plan, "propose_ir_cohort_feedback", lambda *_args: None)
 
-    feedback.completed(_closed_episode(), BlackoutKind.BLACKOUT_REAL)
+    feedback.completed(tuple(map(evidence_from_row, _closed_episode())), BlackoutKind.BLACKOUT_REAL)
 
     assert model.apply_calls == []
     assert (tmp_path / "history.jsonl").exists()
@@ -569,9 +604,9 @@ def test_quick_self_test_waits_for_ema_horizon_then_runs_once(
     tmp_path: Path, monkeypatch, self_test_daemon
 ) -> None:
     command_config = _command_config(tmp_path)
-    monkeypatch.setattr(monitor, "NUT_COMMAND_CONFIG_PATH", command_config)
+    monkeypatch.setattr(nut_self_test, "NUT_COMMAND_CONFIG_PATH", command_config)
     command = Mock(return_value=Mock(returncode=0))
-    monkeypatch.setattr(monitor.subprocess, "run", command)
+    monkeypatch.setattr(nut_self_test.subprocess, "run", command)
     daemon = self_test_daemon(
         (
             _observation("OL", 100.0, monotonic_ns=1_000_000_000),
@@ -596,9 +631,9 @@ def test_quick_self_test_respects_recent_natural_blackout_and_self_test(
     tmp_path: Path, monkeypatch, status: str, self_test_daemon
 ) -> None:
     command_config = _command_config(tmp_path)
-    monkeypatch.setattr(monitor, "NUT_COMMAND_CONFIG_PATH", command_config)
+    monkeypatch.setattr(nut_self_test, "NUT_COMMAND_CONFIG_PATH", command_config)
     command = Mock(return_value=Mock(returncode=0))
-    monkeypatch.setattr(monitor.subprocess, "run", command)
+    monkeypatch.setattr(nut_self_test.subprocess, "run", command)
     _write_event(tmp_path, status, "2026-08-21T00:00:00Z")
     daemon = self_test_daemon(
         (
@@ -618,9 +653,9 @@ def test_quick_self_test_requires_full_online_ups(
     tmp_path: Path, monkeypatch, status: str, battery_pct: float, self_test_daemon
 ) -> None:
     command_config = _command_config(tmp_path)
-    monkeypatch.setattr(monitor, "NUT_COMMAND_CONFIG_PATH", command_config)
+    monkeypatch.setattr(nut_self_test, "NUT_COMMAND_CONFIG_PATH", command_config)
     command = Mock(return_value=Mock(returncode=0))
-    monkeypatch.setattr(monitor.subprocess, "run", command)
+    monkeypatch.setattr(nut_self_test.subprocess, "run", command)
     daemon = self_test_daemon(
         (
             _observation("OL", 100.0, monotonic_ns=1_000_000_000),
@@ -638,9 +673,9 @@ def test_quick_self_test_skips_malformed_telemetry_without_affecting_publication
     tmp_path: Path, monkeypatch, self_test_daemon
 ) -> None:
     command_config = _command_config(tmp_path)
-    monkeypatch.setattr(monitor, "NUT_COMMAND_CONFIG_PATH", command_config)
+    monkeypatch.setattr(nut_self_test, "NUT_COMMAND_CONFIG_PATH", command_config)
     command = Mock(return_value=Mock(returncode=0))
-    monkeypatch.setattr(monitor.subprocess, "run", command)
+    monkeypatch.setattr(nut_self_test.subprocess, "run", command)
     event_path = tmp_path / "telemetry.jsonl"
     event_path.write_text("not-json\n")
     daemon = self_test_daemon(
@@ -663,9 +698,9 @@ def test_quick_self_test_failure_is_health_only_and_not_retried_same_day(
     tmp_path: Path, monkeypatch, self_test_daemon
 ) -> None:
     command_config = _command_config(tmp_path)
-    monkeypatch.setattr(monitor, "NUT_COMMAND_CONFIG_PATH", command_config)
+    monkeypatch.setattr(nut_self_test, "NUT_COMMAND_CONFIG_PATH", command_config)
     command = Mock(return_value=Mock(returncode=1))
-    monkeypatch.setattr(monitor.subprocess, "run", command)
+    monkeypatch.setattr(nut_self_test.subprocess, "run", command)
     daemon = self_test_daemon(
         (
             _observation("OL", 100.0, monotonic_ns=1_000_000_000),

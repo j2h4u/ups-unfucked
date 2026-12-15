@@ -86,11 +86,16 @@ if ! command -v python3 &>/dev/null; then
     log_error "Python 3 not found. Install with: apt install python3"
     exit 1
 fi
-if ! python3 -c 'import sys; raise SystemExit(sys.version_info < (3, 13))'; then
-    log_error "Python 3.13 or newer is required"
+if ! /usr/bin/python3 -c 'import sys; raise SystemExit(sys.version_info < (3, 13))'; then
+    log_error "The service requires /usr/bin/python3 version 3.13 or newer"
     exit 1
 fi
 log_ok "Python 3 found: $(python3 --version)"
+
+if ! /usr/bin/python3 -c 'from systemd.daemon import notify'; then
+    log_error "The service requires python3-systemd for /usr/bin/python3 (apt install python3-systemd)"
+    exit 1
+fi
 
 # Check systemd
 if ! command -v systemctl &>/dev/null; then
@@ -703,47 +708,14 @@ ModelOwner(
 )
 ' "$model"
     else
-        if PYTHONPATH="$REPO_ROOT" python3 -c '
-import json
-import sys
-from pathlib import Path
-
-state = json.loads(Path(sys.argv[1]).read_text())
-physics = state.get("physics") if isinstance(state, dict) else None
-changed = isinstance(state, dict) and (
-    state.get("soh") is not None or state.get("lut") is not None
-    or isinstance(physics, dict) and "peukert_exponent" in physics
-)
-raise SystemExit(not changed)
-' "$model"; then
+        model_normalized="$(PYTHONPATH="$REPO_ROOT" python3 "$REPO_ROOT/scripts/normalize_model.py" "$model")"
+        if [[ -n "$model_normalized" ]]; then
             STATE_INCOMPATIBLE="yes"
-        fi
-        model_normalized="$(PYTHONPATH="$REPO_ROOT" python3 -c '
-import json
+            PYTHONPATH="$REPO_ROOT" python3 -c '
 import sys
-from pathlib import Path
-
-from src.adapters import model_state_schema as schema
-from src.adapters import model_state_persistence as files
-
-path = Path(sys.argv[1])
-state = json.loads(path.read_text())
-changed = False
-if isinstance(state, dict):
-    changed = state.pop("soh", None) is not None
-    changed = state.pop("lut", None) is not None or changed
-    physics = state.get("physics")
-    if isinstance(physics, dict) and "peukert_exponent" in physics:
-        del physics["peukert_exponent"]
-        changed = True
-if changed:
-    schema.validate_target_state(state, source=str(path))
-    files.atomic_write_model(path, schema.canonical_json(state))
-    print("yes")
-else:
-    print("no")
-' "$model")"
-        if [[ "$model_normalized" == "yes" ]]; then
+from src.adapters.model_state_persistence import atomic_write_model
+atomic_write_model(sys.argv[1], sys.stdin.read())
+' "$model" <<< "$model_normalized"
             log_ok "Removed fixed battery assumptions from model state"
         fi
     fi

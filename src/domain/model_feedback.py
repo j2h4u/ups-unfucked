@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from statistics import median
 from typing import Any, TypeGuard
 
-from src.domain.values import MAX_IR_K, MIN_IR_K, FrozenModelSnapshot
+from src.domain.values import MAX_IR_K, MIN_IR_K, FrozenModelSnapshot, status_flags
 
 _MAX_STEP = 0.002
 _MIN_PROPOSAL_DECREMENT = 0.001
@@ -58,8 +58,18 @@ class ModelFeedbackProposal:
 RawSample = tuple[datetime, float, float]
 
 
+@dataclass(frozen=True, slots=True)
+class LearningEvidence:
+    """Physical readings needed to assess a load step, without a wire schema."""
+
+    time: object
+    voltage: object
+    load: object
+    status: object
+
+
 def extract_ir_observation(
-    rows: Sequence[Mapping[str, Any]],
+    rows: Sequence[LearningEvidence],
     *,
     event_at: str | None = None,
 ) -> IRObservation | None:
@@ -194,12 +204,12 @@ def _coerce_observation(value: IRObservation | Mapping[str, Any]) -> IRObservati
     )
 
 
-def _natural_event(rows: Sequence[Mapping[str, Any]]) -> list[RawSample] | None:
+def _natural_event(rows: Sequence[LearningEvidence]) -> list[RawSample] | None:
     start = next((index for index, row in enumerate(rows) if _is_ob(row)), None)
     if start is None:
         return None
     end = next((index for index in range(start + 1, len(rows)) if not _is_ob(rows[index])), None)
-    if end is None or "OL" not in str(rows[end].get("status", "")).split():
+    if end is None or "OL" not in status_flags(rows[end].status):
         return None
     event_rows = rows[start:end]
     if any(_is_cal(row) for row in event_rows):
@@ -289,10 +299,10 @@ def _line_at_transition(points: list[RawSample], transition: datetime) -> tuple[
     return slope, y_mean - slope * x_mean
 
 
-def _raw_sample(row: Mapping[str, Any]) -> RawSample | None:
-    timestamp = _parse_timestamp(row.get("at"))
-    voltage = row.get("battery_v")
-    load = row.get("load_pct")
+def _raw_sample(row: LearningEvidence) -> RawSample | None:
+    timestamp = _parse_timestamp(row.time)
+    voltage = row.voltage
+    load = row.load
     if timestamp is None or not _finite_number(voltage) or not _finite_number(load):
         return None
     voltage = float(voltage)
@@ -355,13 +365,13 @@ def _normalize_timestamp(value: object) -> str | None:
     return timestamp.isoformat(timespec="seconds").replace("+00:00", "Z") if timestamp else None
 
 
-def _is_ob(row: Mapping[str, Any]) -> bool:
-    return "OB" in str(row.get("status", "")).split()
+def _is_ob(row: LearningEvidence) -> bool:
+    return "OB" in status_flags(row.status)
 
 
-def _is_cal(row: Mapping[str, Any]) -> bool:
-    return "CAL" in str(row.get("status", "")).split()
+def _is_cal(row: LearningEvidence) -> bool:
+    return "CAL" in status_flags(row.status)
 
 
-def _has_lb(row: Mapping[str, Any]) -> bool:
-    return "LB" in str(row.get("status", "")).split()
+def _has_lb(row: LearningEvidence) -> bool:
+    return "LB" in status_flags(row.status)

@@ -1,10 +1,12 @@
 import json
+import time
 from dataclasses import replace
 from threading import Event
 from unittest.mock import Mock
 
 import pytest
 
+from src.latch_storage import LatchCheckpoint
 from src.monitor import MonitorDaemon, RuntimeDependencies
 from src.monitor_config import Config
 from src.runtime_repository import RuntimeRepository
@@ -17,7 +19,7 @@ def _fake_daemon(tmp_path, observations, repository, *, latch_path=None):
     return MonitorDaemon(
         Config(model_dir=tmp_path),
         RuntimeDependencies(_Telemetry(observations), _Model(), _Publisher(), repository),
-        latch_path=latch_path,
+        checkpoint=LatchCheckpoint(latch_path),
     )
 
 
@@ -146,7 +148,7 @@ def test_latch_write_failure_does_not_prevent_publication(tmp_path, monkeypatch)
     low = replace(_observation("OB", 50.0), battery_voltage_v=10.8)
     writer = Mock()
     daemon = _fake_daemon(tmp_path, (low,), writer, latch_path=tmp_path / "ups.dev.latch")
-    monkeypatch.setattr("src.latch_storage._atomic_write_text", Mock(side_effect=OSError("failed")))
+    monkeypatch.setattr("src.latch_storage.atomic_write_text", Mock(side_effect=OSError("failed")))
 
     assert daemon.poll_once().publication.virtual_status_token == "OB DISCHRG LB"
     assert len(daemon._publisher.publications) == 1
@@ -164,7 +166,7 @@ def test_uncertain_latch_write_reconciles_even_if_latch_returns_to_old_value(tmp
         path.write_text(text)
         raise OSError("directory sync failed")
 
-    monkeypatch.setattr("src.latch_storage._atomic_write_text", visible_then_fail)
+    monkeypatch.setattr("src.latch_storage.atomic_write_text", visible_then_fail)
     checkpoint = LatchCheckpoint(path)
     checkpoint.save_if_changed(low)
     assert checkpoint.saved is None
@@ -172,6 +174,54 @@ def test_uncertain_latch_write_reconciles_even_if_latch_returns_to_old_value(tmp
     checkpoint.save_if_changed(old)
     assert checkpoint.saved == old
     assert not path.exists()
+
+
+@pytest.mark.parametrize("clearing", [False, True])
+def test_latch_timeout_is_nonfatal_and_retries(tmp_path, monkeypatch, clearing):
+    from src.application.safety import SafetyLatch, VirtualLbSource
+    from src.latch_storage import read_latch
+
+    path = tmp_path / "latch"
+    low = SafetyLatch(True, VirtualLbSource.HARD_FLOOR)
+    if clearing:
+        path.write_text(low.source.value)
+    checkpoint = LatchCheckpoint(path, deadline_s=0.02)
+    desired = SafetyLatch() if clearing else low
+    original = checkpoint._write
+
+    def blocked(latch):
+        time.sleep(0.2)
+        original(latch)
+
+    monkeypatch.setattr(checkpoint, "_write", blocked)
+    checkpoint.save_if_changed(desired)
+    assert checkpoint.saved is None
+    monkeypatch.setattr(checkpoint, "_write", original)
+    checkpoint.save_if_changed(desired)
+    assert checkpoint.saved == desired
+    assert read_latch(path) == desired
+
+
+def test_latch_checkpoint_does_not_swallow_earlier_deadline(tmp_path, monkeypatch):
+    from src.adapters.deadline import run_with_deadline
+    from src.application.safety import SafetyLatch, VirtualLbSource
+
+    checkpoint = LatchCheckpoint(tmp_path / "latch", deadline_s=0.2)
+    monkeypatch.setattr(checkpoint, "_write", lambda _latch: time.sleep(0.2))
+    low = SafetyLatch(True, VirtualLbSource.HARD_FLOOR)
+    with pytest.raises(TimeoutError, match="outer.*deadline"):
+        run_with_deadline(
+            lambda: checkpoint.save_if_changed(low), deadline_s=0.02, operation_name="outer"
+        )
+
+
+def test_latch_filesystem_timeout_is_nonfatal(tmp_path, monkeypatch):
+    from src.application.safety import SafetyLatch, VirtualLbSource
+
+    checkpoint = LatchCheckpoint(tmp_path / "latch")
+    monkeypatch.setattr(checkpoint, "_write", Mock(side_effect=TimeoutError("filesystem")))
+    checkpoint.save_if_changed(SafetyLatch(True, VirtualLbSource.HARD_FLOOR))
+    assert checkpoint.saved is None
 
 
 def test_torn_live_journal_does_not_stop_safety_poll(tmp_path):

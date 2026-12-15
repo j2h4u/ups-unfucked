@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import re
 import select
 import subprocess
 import time
@@ -31,6 +32,9 @@ def emit(event: str, *, include_snapshot: bool = False) -> None:
 def edge(line: str | None) -> str | None:
     if line is None:
         return None
+    marker = re.match(r"(?:[A-Z]+ - )?UPS_POLL_EDGE=(loss|recovery)(?: |$)", line)
+    if marker:
+        return marker.group(1)
     loss = "Safety poll unavailable:" in line
     recovery = "Safety poll recovered" in line or "Safety poll ready" in line
     if loss == recovery:

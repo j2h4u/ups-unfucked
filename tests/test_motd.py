@@ -80,6 +80,7 @@ def test_motd_replaces_discharge_runtime_with_recharge_eta(tmp_path: Path) -> No
         ("OB DISCHRG", "OB CHRG", "On Battery", "runtime 47m"),
         ("OL", "OL OB CHRG", "Online", "runtime 47m"),
         ("OL", "OL CAL CHRG", "Online", "runtime 47m"),
+        ("OL", "OL CHRG DISCHRG", "Online", "runtime 47m"),
     ],
 )
 def test_motd_matches_complete_status_tokens(

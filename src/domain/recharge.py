@@ -2,10 +2,10 @@
 
 import math
 
-from src.domain.values import PhysicalObservation
+from src.domain.values import PhysicalObservation, TrackingEvidence
 
 
-def recharge_eligible(observation: PhysicalObservation) -> bool:
+def recharge_eligible(observation: PhysicalObservation | TrackingEvidence) -> bool:
     status = set(observation.raw_status.split())
     pct, voltage, load = (
         observation.battery_pct,

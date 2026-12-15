@@ -7,12 +7,13 @@ from typing import Literal
 
 from src.domain.model_feedback import (
     IRObservation,
+    LearningEvidence,
     ModelFeedbackProposal,
     extract_ir_observation,
     propose_ir_cohort_feedback,
 )
 from src.domain.time import utc_second
-from src.domain.values import FrozenModelSnapshot, confirmed_outage
+from src.domain.values import FrozenModelSnapshot, TrackingEvidence, confirmed_outage, status_flags
 
 # Covers the 10-second command timeout and two seconds of polling margin.
 QUICK_SELF_TEST_ATTRIBUTION_WINDOW_S = 12.0
@@ -29,12 +30,12 @@ class FeedbackPlan:
 class FeedbackEvidence:
     event_kinds: Mapping[str, str]
     attempts: Sequence[str]
-    records: Sequence[Mapping[str, object]]
+    records: Sequence[TrackingEvidence]
     observations: Sequence[Mapping[str, object]]
 
 
 def plan_ir_feedback(
-    episode: Sequence[Mapping[str, object]],
+    episode: Sequence[TrackingEvidence],
     evidence: FeedbackEvidence,
     snapshot: FrozenModelSnapshot,
     attribution_window_s: float,
@@ -54,12 +55,12 @@ def plan_ir_feedback(
     if (
         not provenance_confirmed
         and kind != "blackout"
-        and not any(confirmed_outage(row.get("status"), row.get("input_v")) for row in episode)
+        and not any(confirmed_outage(row.raw_status, row.input_voltage_v) for row in episode)
     ):
         return "unresolved_provenance"
     observation = None
     if kind != "ir_observation":
-        observation = extract_ir_observation(episode, event_at=event_at)
+        observation = extract_ir_observation(learning_evidence(episode), event_at=event_at)
         if observation is None:
             return None
     eligible = [item for item in evidence.observations if str(item["event_at"]) <= event_at]
@@ -67,34 +68,41 @@ def plan_ir_feedback(
     return FeedbackPlan(event_at, observation, proposal)
 
 
+def learning_evidence(rows: Sequence[TrackingEvidence]) -> tuple[LearningEvidence, ...]:
+    """Project telemetry records into the readings used by model learning."""
+    return tuple(
+        LearningEvidence(row.timestamp, row.battery_voltage_v, row.load_percent, row.raw_status)
+        for row in rows
+    )
+
+
 def closed_episodes(
-    records: Sequence[Mapping[str, object]],
-) -> tuple[tuple[dict[str, object], ...], ...]:
-    completed: list[tuple[dict[str, object], ...]] = []
-    active: list[dict[str, object]] | None = None
+    records: Sequence[TrackingEvidence],
+) -> tuple[tuple[TrackingEvidence, ...], ...]:
+    completed: list[tuple[TrackingEvidence, ...]] = []
+    active: list[TrackingEvidence] | None = None
     for record in records:
-        flags = str(record.get("status", "")).split()
+        flags = status_flags(record.raw_status)
         if "OB" in flags or "CAL" in flags:
             active = active or []
-            active.append(dict(record))
+            active.append(record)
         elif active is not None and "OL" in flags:
-            active.append(dict(record))
+            active.append(record)
             completed.append(tuple(active))
             active = None
     return tuple(completed)
 
 
-def event_start(records: Sequence[Mapping[str, object]]) -> str | None:
+def event_start(records: Sequence[TrackingEvidence]) -> str | None:
     for record in records:
-        flags = str(record.get("status", "")).split()
-        at = record.get("at")
-        if ("OB" in flags or "CAL" in flags) and isinstance(at, str):
-            return at
+        flags = status_flags(record.raw_status)
+        if "OB" in flags or "CAL" in flags:
+            return record.timestamp
     return None
 
 
 def ambiguous_attempt(
-    event_at: str, attempts: Sequence[str], records: Sequence[Mapping[str, object]], window_s: float
+    event_at: str, attempts: Sequence[str], records: Sequence[TrackingEvidence], window_s: float
 ) -> bool:
     earlier = [at for at in attempts if at <= event_at]
     if not earlier:
@@ -105,9 +113,8 @@ def ambiguous_attempt(
     if (event_time - attempt_time).total_seconds() <= window_s:
         return True
     return not any(
-        isinstance(row.get("at"), str)
-        and attempt < utc_second(str(row["at"])) < event_at
-        and "OL" in str(row.get("status", "")).split()
-        and not {"OB", "CAL"}.intersection(str(row.get("status", "")).split())
+        attempt < utc_second(row.timestamp) < event_at
+        and "OL" in status_flags(row.raw_status)
+        and not {"OB", "CAL"}.intersection(status_flags(row.raw_status))
         for row in records
     )

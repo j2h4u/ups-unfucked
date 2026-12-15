@@ -3,8 +3,9 @@
 import logging
 from pathlib import Path
 
+from src.adapters.atomic_file import atomic_write_text
+from src.adapters.deadline import DeadlineExceeded, SafetyPublicationError, run_with_deadline
 from src.application.safety import SafetyLatch, VirtualLbSource
-from src.virtual_ups_exporter import _atomic_write_text
 
 logger = logging.getLogger("ups-battery-monitor")
 
@@ -23,8 +24,9 @@ def read_latch(path: Path | None) -> SafetyLatch:
 
 
 class LatchCheckpoint:
-    def __init__(self, path: Path | None) -> None:
+    def __init__(self, path: Path | None, *, deadline_s: float = 0.5) -> None:
         self.path = path
+        self.deadline_s = deadline_s
         self.saved: SafetyLatch | None = read_latch(path)
 
     @property
@@ -36,12 +38,27 @@ class LatchCheckpoint:
         if self.path is None or latch == self.saved:
             return
         try:
-            if latch.source is None:
-                self.path.unlink(missing_ok=True)
-            else:
-                _atomic_write_text(self.path, latch.source.value, mode=0o600, byte_limit=64)
-        except OSError as error:
+            run_with_deadline(
+                lambda: self._write(latch),
+                deadline_s=self.deadline_s,
+                operation_name="latch checkpoint",
+            )
+        except DeadlineExceeded as error:
+            if error.operation_name != "latch checkpoint":
+                self.saved = None
+                raise
+            logger.error("Cannot persist safety latch: %s", error)
+            self.saved = None
+            return
+        except (OSError, SafetyPublicationError) as error:
             logger.error("Cannot persist safety latch: %s", error)
             self.saved = None
             return
         self.saved = latch
+
+    def _write(self, latch: SafetyLatch) -> None:
+        assert self.path is not None
+        if latch.source is None:
+            self.path.unlink(missing_ok=True)
+        else:
+            atomic_write_text(self.path, latch.source.value, mode=0o600, byte_limit=64)

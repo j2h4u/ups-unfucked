@@ -9,9 +9,12 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Thread
+from types import SimpleNamespace
 
 import pytest
 
+from scripts import ups_rtc_watch as rtc
+from src.adapters.atomic_cleanup import cleanup_atomic_publication
 from src.application.publication_freshness import (
     PublicationFreshnessState,
     PublicationFreshnessTracker,
@@ -21,7 +24,6 @@ from src.application.safety import (
     SafetyCalculation,
     SafetyInputs,
     calculate_safety,
-    make_safety_publication,
 )
 from src.battery_math.lut import LutPoint
 from src.domain.values import BlackoutKind, FrozenModelSnapshot, PhysicalObservation
@@ -33,7 +35,6 @@ from src.virtual_ups_exporter import (
     _atomic_write_text,
     _run_with_deadline,
 )
-from src.virtual_ups_exporter.atomic_publication_cleanup import cleanup_atomic_publication
 
 
 def _snapshot() -> FrozenModelSnapshot:
@@ -121,16 +122,14 @@ def test_recharge_eta_retains_only_unexpired_cycle(
     calculation = calculate_safety(
         inputs=SafetyInputs(13.3, 20.0, BlackoutKind.ONLINE, 5), snapshot=snapshot
     )
-    exporter.stage(PollPublicationContext(started, snapshot, calculation, 1.0))
-    exporter.publish(make_safety_publication(started, calculation))
+    exporter.publish(PollPublicationContext(started, snapshot, calculation, 1.0))
     now[0] = failure_age
     exporter.handle_poll_failure(ConnectionError("down"))
     recovered = replace(
         _observation("OL CHRG", battery_pct=34.0),
         wall_time_utc=started.wall_time_utc + timedelta(minutes=12),
     )
-    exporter.stage(PollPublicationContext(recovered, snapshot, calculation, 1.0))
-    exporter.publish(make_safety_publication(recovered, calculation))
+    exporter.publish(PollPublicationContext(recovered, snapshot, calculation, 1.0))
     assert f"battery.recharge.runtime: {expected_eta}\n" in output.read_text()
 
 
@@ -141,8 +140,41 @@ def _publish_online(exporter: VirtualUpsExporter) -> None:
         inputs=SafetyInputs(13.3, 20.0, BlackoutKind.ONLINE, 5),
         snapshot=snapshot,
     )
-    exporter.stage(PollPublicationContext(observation, snapshot, calculation, 1.0))
-    exporter.publish(make_safety_publication(observation, calculation))
+    exporter.publish(PollPublicationContext(observation, snapshot, calculation, 1.0))
+
+
+def test_publication_returns_exact_result_derived_from_single_poll(tmp_path: Path) -> None:
+    output = tmp_path / "ups.dev"
+    exporter = VirtualUpsExporter(virtual_ups_path=output)
+    observation = _observation("OB LB")
+    snapshot = _snapshot()
+    calculation = calculate_safety(
+        inputs=SafetyInputs(13.3, 20.0, BlackoutKind.BLACKOUT_REAL, 5), snapshot=snapshot
+    )
+    result = exporter.publish(PollPublicationContext(observation, snapshot, calculation, 1.0))
+    text = output.read_text()
+    assert f"ups.status: {result.virtual_status_token}\n" in text
+    assert f"ups.raw.status: {result.raw_status}\n" in text
+    assert result.raw_lb_observed
+    assert "ups.raw.lb_observed: yes\n" in text
+    assert f"ups.safety.event_class: {result.event_class.value}\n" in text
+
+
+def test_contradictory_charging_flags_keep_runtime(tmp_path: Path) -> None:
+    metrics, _ = _publish_metrics(
+        tmp_path, status="OL CHRG DISCHRG", blackout_kind=BlackoutKind.ONLINE, battery_pct=73.0
+    )
+    assert metrics["battery.runtime"]
+
+
+def test_rtc_recovery_accepts_fresh_exporter_output(tmp_path: Path, monkeypatch) -> None:
+    marker = tmp_path / "rtc-attempted"
+    marker.write_text("00000000-0000-0000-0000-000000000001")
+    output = tmp_path / "ups.dev"
+    _publish_online(VirtualUpsExporter(virtual_ups_path=output))
+    monkeypatch.setattr(rtc.subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout="OL\n"))
+    rtc.recover(tmp_path, output, output.stat().st_mtime, "00000000-0000-0000-0000-000000000002")
+    assert not marker.exists()
 
 
 def _publish_metrics(
@@ -160,8 +192,7 @@ def _publish_metrics(
         inputs=SafetyInputs(13.3, 20.0, blackout_kind, 5),
         snapshot=snapshot,
     )
-    exporter.stage(PollPublicationContext(observation, snapshot, calculation, 1.0))
-    exporter.publish(make_safety_publication(observation, calculation))
+    exporter.publish(PollPublicationContext(observation, snapshot, calculation, 1.0))
     metrics = dict(
         line.split(": ", maxsplit=1) for line in output.read_text(encoding="utf-8").splitlines()
     )
@@ -264,8 +295,7 @@ def test_outage_loss_uses_remaining_margin_and_logs_once(tmp_path: Path, caplog)
         inputs=SafetyInputs(13.3, 20.0, BlackoutKind.BLACKOUT_REAL, 5), snapshot=snapshot
     )
     calculation = replace(calculation, runtime_minutes=5.1)
-    exporter.stage(PollPublicationContext(observation, snapshot, calculation, 1.0))
-    exporter.publish(make_safety_publication(observation, calculation))
+    exporter.publish(PollPublicationContext(observation, snapshot, calculation, 1.0))
 
     now[0] = 1.0
     assert not exporter.handle_poll_failure(ConnectionError("down")).fail_safe_active
@@ -295,8 +325,7 @@ def test_outage_loss_preserves_existing_modeled_lb(tmp_path: Path) -> None:
     calculation = calculate_safety(
         inputs=SafetyInputs(10.8, 20.0, BlackoutKind.BLACKOUT_REAL, 5), snapshot=snapshot
     )
-    exporter.stage(PollPublicationContext(observation, snapshot, calculation, 1.0))
-    exporter.publish(make_safety_publication(observation, calculation))
+    exporter.publish(PollPublicationContext(observation, snapshot, calculation, 1.0))
     original = output.read_text()
     assert " LB" in original
 
@@ -341,8 +370,7 @@ def test_loss_deadline_uses_eligible_last_reserve(
     snapshot = _snapshot()
     calculation = calculate_safety(inputs=SafetyInputs(13.3, 20.0, kind, 5), snapshot=snapshot)
     calculation = replace(calculation, runtime_minutes=runtime)
-    exporter.stage(PollPublicationContext(observation, snapshot, calculation, 1.0))
-    exporter.publish(make_safety_publication(observation, calculation))
+    exporter.publish(PollPublicationContext(observation, snapshot, calculation, 1.0))
     now[0] = deadline - 0.01
     assert not exporter.handle_poll_failure(ConnectionError("down")).fail_safe_active
     now[0] = deadline
@@ -360,8 +388,7 @@ def test_invalid_observation_shortens_extended_deadline_without_reset(tmp_path: 
         inputs=SafetyInputs(13.3, 20.0, BlackoutKind.ONLINE, 5), snapshot=snapshot
     )
     calculation = replace(calculation, runtime_minutes=44.0)
-    exporter.stage(PollPublicationContext(observation, snapshot, calculation, 1.0))
-    exporter.publish(make_safety_publication(observation, calculation))
+    exporter.publish(PollPublicationContext(observation, snapshot, calculation, 1.0))
     now[0] = 31.0
     assert exporter.handle_poll_failure(
         ConnectionError("invalid"), invalidate_reserve=True
@@ -381,8 +408,7 @@ def test_custom_long_baseline_still_shortens_to_reserve_margin(tmp_path: Path) -
         inputs=SafetyInputs(13.3, 20.0, BlackoutKind.BLACKOUT_REAL, 5), snapshot=snapshot
     )
     calculation = replace(calculation, runtime_minutes=6.0)
-    exporter.stage(PollPublicationContext(observation, snapshot, calculation, 1.0))
-    exporter.publish(make_safety_publication(observation, calculation))
+    exporter.publish(PollPublicationContext(observation, snapshot, calculation, 1.0))
     now[0] = 59.99
     assert not exporter.handle_poll_failure(ConnectionError("down")).fail_safe_active
     now[0] = 60.0
@@ -1033,7 +1059,7 @@ def test_worker_cleanup_restores_signal_mask_without_installing_handlers(
         raise AssertionError("worker cleanup must not call signal.signal")
 
     monkeypatch.setattr(
-        "src.virtual_ups_exporter.atomic_publication_cleanup.signal.signal",
+        "src.adapters.atomic_cleanup.signal.signal",
         forbidden_signal,
     )
     results: list[tuple[object, object]] = []
@@ -1233,7 +1259,7 @@ def test_periodic_alarm_does_not_extend_nested_outer_deadline() -> None:
 
 
 def test_deadline_install_failure_does_not_leave_owner(monkeypatch) -> None:
-    from src.virtual_ups_exporter import deadline
+    from src.adapters import deadline
 
     original = signal.signal
     with monkeypatch.context() as patch:
@@ -1246,7 +1272,7 @@ def test_deadline_install_failure_does_not_leave_owner(monkeypatch) -> None:
 
 
 def test_deadline_cleanup_failure_does_not_mask_primary(monkeypatch) -> None:
-    from src.virtual_ups_exporter import deadline
+    from src.adapters import deadline
 
     original_handler = signal.getsignal(signal.SIGALRM)
     original_timer = signal.getitimer(signal.ITIMER_REAL)
@@ -1268,7 +1294,7 @@ def test_deadline_cleanup_failure_does_not_mask_primary(monkeypatch) -> None:
 
 
 def test_deadline_cleanup_failure_is_not_hidden_by_caller_exception(monkeypatch) -> None:
-    from src.virtual_ups_exporter import deadline
+    from src.adapters import deadline
 
     original_handler = signal.getsignal(signal.SIGALRM)
     original_timer = signal.getitimer(signal.ITIMER_REAL)
@@ -1327,12 +1353,11 @@ def test_non_main_safety_publication_fails_closed_without_unbounded_write(tmp_pa
         inputs=SafetyInputs(13.3, 20.0, BlackoutKind.ONLINE, 5),
         snapshot=snapshot,
     )
-    exporter.stage(PollPublicationContext(observation, snapshot, calculation, 1.0))
     failures: list[BaseException] = []
 
     def publish_from_worker() -> None:
         try:
-            exporter.publish(make_safety_publication(observation, calculation))
+            exporter.publish(PollPublicationContext(observation, snapshot, calculation, 1.0))
         except BaseException as error:
             failures.append(error)
 

@@ -3,9 +3,7 @@
 import argparse
 import logging
 import math
-import shlex
 import signal
-import subprocess
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -14,18 +12,20 @@ from pathlib import Path
 from typing import Protocol
 
 from src.adapters.model_owner import ModelOwner
+from src.adapters.nut_self_test import run_quick_self_test as _run_quick_self_test
+from src.adapters.nut_self_test import supports_endpoint
 from src.adapters.nut_telemetry import NutTelemetry
 from src.application.model_port import ModelSnapshotPort
 from src.application.ports import PhysicalTelemetryPort
 from src.application.publication_freshness import telemetry_loss_grace_s
 from src.application.runtime_errors import RuntimeErrorBoundary
 from src.application.safety import (
+    RawLowConfirmation,
     SafetyCalculation,
     SafetyInputs,
     SafetyPublication,
     calculate_safety,
     conservative_safety_kind,
-    make_safety_publication,
 )
 from src.application.self_test_attribution import SelfTestAttribution
 from src.domain.values import (
@@ -49,16 +49,11 @@ try:
     from systemd.daemon import notify as sd_notify  # pyright: ignore[reportMissingImports]
 except ImportError:
 
-    def sd_notify(_status: str) -> None:
-        return None
+    def sd_notify(_status: str) -> bool:
+        return False
 
 
 logger = logging.getLogger("ups-battery-monitor")
-
-QUICK_SELF_TEST_ADDRESS = "cyberpower@localhost"
-QUICK_SELF_TEST_COMMAND = "test.battery.start.quick"
-NUT_COMMAND_CONFIG_PATH = Path("/etc/nut/upsmon.conf")
-RAW_LOW_CONFIRMATION_SECONDS = 2.0
 
 
 class InvalidObservationBoundary(RuntimeErrorBoundary):
@@ -79,9 +74,7 @@ class InvalidObservationBoundary(RuntimeErrorBoundary):
 
 
 class PollPublisher(Protocol):
-    def stage(self, context: PollPublicationContext) -> None: ...
-
-    def publish(self, publication: SafetyPublication) -> None: ...
+    def publish(self, context: PollPublicationContext) -> SafetyPublication: ...
 
     def record_channel_error(self, channel: str, error: BaseException | str) -> None: ...
 
@@ -150,7 +143,7 @@ class MonitorDaemon:
         *,
         ema_filter: EMAFilter | None = None,
         clocks: RuntimeClocks = RuntimeClocks(),
-        latch_path: Path | None = None,
+        checkpoint: LatchCheckpoint | None = None,
     ) -> None:
         self.config = config
         self._telemetry = dependencies.telemetry
@@ -164,9 +157,9 @@ class MonitorDaemon:
         self._monotonic_clock = clocks.monotonic
         self._sleeper = clocks.sleep
         self._notifier = clocks.notify
-        self._checkpoint = LatchCheckpoint(latch_path)
+        self._checkpoint = checkpoint or LatchCheckpoint(None)
         self._latch = self._checkpoint.initial
-        self._raw_low_since: float | None = None
+        self._raw_low = RawLowConfirmation()
         self._running: bool | None = None
         self._closed = False
         self._poll_unavailable: bool | None = None
@@ -231,17 +224,15 @@ class MonitorDaemon:
             inputs=SafetyInputs(voltage, load, safety_kind, self.config.shutdown_minutes),
             snapshot=snapshot,
         )
-        if raw.next_latch.virtual_lb and not self._latch.virtual_lb:
-            now = self._monotonic_clock()
-            if self._raw_low_since is None:
-                self._raw_low_since = now
-            elif now - self._raw_low_since >= RAW_LOW_CONFIRMATION_SECONDS:
-                if not calculation.next_latch.virtual_lb:
-                    logger.warning("Sustained raw reserve crossed the safety threshold")
-                    calculation = raw
-        else:
-            self._raw_low_since = None
-        publication = make_safety_publication(observation, calculation)
+        confirmation_time = (
+            self._monotonic_clock()
+            if raw.next_latch.virtual_lb and not self._latch.virtual_lb
+            else 0.0
+        )
+        selected = self._raw_low.select(calculation, raw, self._latch, confirmation_time)
+        if selected is raw and selected is not calculation:
+            logger.warning("Sustained raw reserve crossed the safety threshold")
+        calculation = selected
         context = PollPublicationContext(
             observation=observation,
             snapshot=snapshot,
@@ -249,11 +240,13 @@ class MonitorDaemon:
             poll_latency_ms=max(0.0, (self._monotonic_clock() - started) * 1000.0),
             shutdown_threshold_minutes=self.config.shutdown_minutes,
         )
-        self._publisher.stage(context)
-        self._publisher.publish(publication)
+        publication = self._publisher.publish(context)
         self._publisher.clear_channel_error("poll")
         if self._poll_unavailable is not False:
-            logger.info("Safety poll recovered" if self._poll_unavailable else "Safety poll ready")
+            logger.info(
+                "UPS_POLL_EDGE=recovery %s",
+                "Safety poll recovered" if self._poll_unavailable else "Safety poll ready",
+            )
             self._poll_unavailable = False
 
         self._latch = calculation.next_latch
@@ -288,7 +281,7 @@ class MonitorDaemon:
         ):
             return
         due = record_due_self_test(
-            self.config,
+            supports_endpoint(self.config.ups_name, self.config.nut_host, self.config.nut_port),
             now,
             latest_activity,
             record_attempt,
@@ -358,8 +351,7 @@ class MonitorDaemon:
 
     def _notify_iteration(self, published: bool, ready_sent: bool) -> bool:
         if self._running and published and not ready_sent:
-            self._notifier("READY=1")
-            ready_sent = True
+            ready_sent = bool(self._notifier("READY=1"))
         if self._running and self._publisher.watchdog_healthy:
             self._notifier("WATCHDOG=1")
         return ready_sent
@@ -394,11 +386,11 @@ class MonitorDaemon:
         self._self_test_dispatch.revoke()
         self._attribution.discontinuity()
         self._poll_unavailable = True
-        self._raw_low_since = None
+        self._raw_low.reset()
         self._first_valid_observation_monotonic_ns = None
         self._publisher.record_channel_error("poll", error)
         logger.warning(
-            "Safety poll unavailable: %s",
+            "UPS_POLL_EDGE=loss Safety poll unavailable: %s",
             error,
             extra={"event_type": "poll_unavailable"},
         )
@@ -549,7 +541,10 @@ def build_daemon(
                 publisher=exporter,
                 repository=repository,
             ),
-            latch_path=virtual_ups_path.with_name(virtual_ups_path.name + ".latch"),
+            checkpoint=LatchCheckpoint(
+                virtual_ups_path.with_name(virtual_ups_path.name + ".latch"),
+                deadline_s=config.polling_interval / 2,
+            ),
         )
         repository.set_self_test_callback(daemon._maybe_run_quick_self_test)
         return daemon
@@ -602,50 +597,6 @@ def _utc(moment: datetime) -> datetime:
     if moment.tzinfo is None:
         return moment.replace(tzinfo=timezone.utc)
     return moment.astimezone(timezone.utc)
-
-
-def _run_quick_self_test(allowed: Callable[[], bool] = lambda: True) -> None:
-    username, password = _read_nut_command_credentials()
-    if not allowed():
-        raise RuntimeError("NUT command became stale")
-    try:
-        result = subprocess.run(
-            [
-                "upscmd",
-                "-u",
-                username,
-                "-p",
-                password,
-                QUICK_SELF_TEST_ADDRESS,
-                QUICK_SELF_TEST_COMMAND,
-            ],
-            capture_output=True,
-            timeout=10,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as error:
-        raise RuntimeError("NUT command could not be started") from error
-    if result.returncode != 0:
-        raise RuntimeError("NUT command returned an error")
-    logger.info("Quick UPS self-test started")
-
-
-def _read_nut_command_credentials() -> tuple[str, str]:
-    try:
-        lines = NUT_COMMAND_CONFIG_PATH.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeError) as error:
-        raise RuntimeError("NUT command credentials are unavailable") from error
-    for line in lines:
-        try:
-            fields = shlex.split(line, comments=True)
-        except ValueError as error:
-            raise RuntimeError("NUT command configuration is malformed") from error
-        if not fields or fields[0] != "MONITOR":
-            continue
-        if len(fields) < 5 or any(not field or "\x00" in field for field in fields[3:5]):
-            raise RuntimeError("NUT command credentials are malformed")
-        return fields[3], fields[4]
-    raise RuntimeError("NUT command credentials are unavailable")
 
 
 if __name__ == "__main__":

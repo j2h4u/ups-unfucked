@@ -6,11 +6,11 @@ from unittest.mock import Mock
 
 import pytest
 
+import src.adapters.nut_self_test as nut_self_test
 import src.monitor as monitor
 import src.runtime_repository as runtime_repository
 import src.self_test_dispatch as self_test_dispatch
 from src.adapters.telemetry_jsonl import TelemetryJsonlWriter
-from src.monitor_config import Config
 from tests.test_runtime_cutover import _daemon, _observation
 
 
@@ -111,8 +111,8 @@ def test_command_is_not_dispatched_after_blocked_credentials_become_stale(
         assert release.wait(2)
         return "user", "password"
 
-    monkeypatch.setattr(monitor, "_read_nut_command_credentials", credentials)
-    monkeypatch.setattr(monitor.subprocess, "run", command)
+    monkeypatch.setattr(nut_self_test, "read_credentials", credentials)
+    monkeypatch.setattr(nut_self_test.subprocess, "run", command)
     online = _observation("OL", 100.0, monotonic_ns=1_200_000_000_000)
     battery = _observation("OB DISCHRG", 90.0, monotonic_ns=1_201_000_000_000)
     daemon = _daemon(tmp_path, (online, battery))
@@ -142,10 +142,18 @@ def test_cooldown_uses_in_memory_activity(tmp_path: Path, age: int, due: bool) -
     now = datetime(2026, 8, 22, tzinfo=timezone.utc)
     record = Mock()
     result = self_test_dispatch.record_due_self_test(
-        Config(model_dir=tmp_path), now, now - timedelta(days=age), record, lambda: True
+        True, now, now - timedelta(days=age), record, lambda: True
     )
     assert result is due
     assert record.call_count == int(due)
+
+
+def test_unsupported_endpoint_does_not_record_attempt() -> None:
+    record = Mock()
+    now = datetime(2026, 8, 22, tzinfo=timezone.utc)
+    assert not nut_self_test.supports_endpoint("other", "localhost", 3493)
+    assert not self_test_dispatch.record_due_self_test(False, now, None, record, lambda: True)
+    record.assert_not_called()
 
 
 def test_stale_observation_does_not_record_attempt(tmp_path: Path) -> None:
@@ -162,7 +170,7 @@ def test_stale_observation_does_not_record_attempt(tmp_path: Path) -> None:
 
     worker = threading.Thread(
         target=self_test_dispatch.record_due_self_test,
-        args=(Config(model_dir=tmp_path), now, None, record, allowed),
+        args=(True, now, None, record, allowed),
     )
     worker.start()
     try:
@@ -179,6 +187,4 @@ def test_storage_failure_prevents_attempt_dispatch(tmp_path: Path) -> None:
     record = Mock(side_effect=OSError("storage unavailable"))
     now = datetime(2026, 8, 22, tzinfo=timezone.utc)
     with pytest.raises(OSError):
-        self_test_dispatch.record_due_self_test(
-            Config(model_dir=tmp_path), now, None, record, lambda: True
-        )
+        self_test_dispatch.record_due_self_test(True, now, None, record, lambda: True)

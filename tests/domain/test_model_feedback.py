@@ -5,6 +5,8 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 import src.domain.model_feedback as model_feedback
+from src.adapters.telemetry_evidence import evidence_from_row
+from src.application.feedback import learning_evidence
 from src.domain.model_feedback import (
     IRObservation,
     ModelFeedbackProposal,
@@ -12,6 +14,14 @@ from src.domain.model_feedback import (
     propose_ir_cohort_feedback,
 )
 from src.domain.values import FrozenModelSnapshot
+
+_extract_ir_observation = extract_ir_observation
+
+
+def extract_ir_observation(rows, **kwargs):
+    return _extract_ir_observation(
+        learning_evidence(tuple(evidence_from_row(row) for row in rows)), **kwargs
+    )
 
 
 def _snapshot(k: float = 0.020) -> FrozenModelSnapshot:
