@@ -54,6 +54,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y nut-server nut-client
           echo /usr/sbin >> "$GITHUB_PATH"
+      - name: Allow isolated NUT monitor
+        run: |
+          if ! unshare --user --map-root-user --mount --propagation private true; then
+            printf 'abi <abi/4.0>,\nprofile ups-ci-unshare /usr/bin/unshare flags=(unconfined) {\n  userns,\n}\n' | sudo apparmor_parser -r
+          fi
+          unshare --user --map-root-user --mount --propagation private true
       - name: Tests with CRAP score
         env:
           UPS_REQUIRE_NUT: "1"
