@@ -269,7 +269,7 @@ class NutSandbox:
 
 def _discover_binaries() -> NutBinaries | None:
     candidates = {
-        "driver": ("/usr/lib/nut/dummy-ups", "/lib/nut/dummy-ups"),
+        "driver": ("/usr/lib/nut/dummy-ups", "/lib/nut/dummy-ups", "/usr/libexec/nut/dummy-ups"),
         "server": ("/usr/lib/nut/upsd", "/lib/nut/upsd"),
         "monitor": ("/usr/lib/nut/upsmon", "/lib/nut/upsmon"),
         "client": ("/usr/bin/upsc", "/bin/upsc"),
