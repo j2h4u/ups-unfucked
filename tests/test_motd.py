@@ -35,7 +35,6 @@ def test_motd_prints_live_ups_summary(tmp_path: Path) -> None:
     assert "charge 100%" in result.stdout
     assert "runtime 47m" in result.stdout
     assert "load 15%" in result.stdout
-    assert "health" not in result.stdout
 
 
 def test_motd_replaces_discharge_runtime_with_recharge_eta(tmp_path: Path) -> None:

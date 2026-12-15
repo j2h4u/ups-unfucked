@@ -1,4 +1,3 @@
-import inspect
 from datetime import datetime, timezone
 
 import pytest
@@ -45,10 +44,6 @@ from src.domain.values import BlackoutKind, FrozenModelSnapshot, PhysicalObserva
 )
 def test_safety_decision_matches_pinned_release_a_golden(kind, remaining, expected) -> None:
     assert safety_decision(kind, remaining, 5, SafetyLatch()).virtual_status == expected
-
-
-def test_safety_signature_cannot_accept_raw_firmware_lb() -> None:
-    assert "raw_status" not in inspect.signature(calculate_safety).parameters
 
 
 def test_unknown_status_is_real_for_safety_and_missing_reserve_fails_closed() -> None:

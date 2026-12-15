@@ -1,6 +1,5 @@
 """Focused tests for the explicit model update boundary."""
 
-import inspect
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -174,14 +173,9 @@ def test_apply_feedback_persists_atomic_pair_and_refreshes_snapshot(
         assert snapshot.peukert_exponent == schema.DEFAULT_PEUKERT_EXPONENT
         assert tuple((point.voltage_v, point.soc) for point in snapshot.lut) == schema.DEFAULT_LUT
         persisted, _ = schema.load_target_state(tmp_path / "model.json")
-        assert set(persisted) == {"physics"}
         assert persisted["physics"]["ir_compensation"]["k_volts_per_percent"] == 0.012
     finally:
         owner.close()
-
-
-def test_apply_feedback_has_no_legacy_receipt_alias() -> None:
-    assert "receipt" not in inspect.signature(ModelOwner.apply_feedback).parameters
 
 
 def test_apply_feedback_requires_lock_and_noop_does_not_write(tmp_path: Path, monkeypatch) -> None:

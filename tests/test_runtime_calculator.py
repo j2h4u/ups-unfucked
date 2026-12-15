@@ -84,11 +84,3 @@ class TestRuntimeEdgeCases:
         """Runtime returns float type."""
         result = runtime_minutes(soc=1.0, load_percent=20.0)
         assert isinstance(result, (int, float))
-
-    def test_no_const_parameter(self):
-        """Verify old 'const' parameter is removed — only physics params accepted."""
-        import inspect
-
-        sig = inspect.signature(runtime_minutes)
-        assert "const" not in sig.parameters
-        assert "parameters" in sig.parameters

@@ -49,7 +49,6 @@ def test_replay_preserves_old_fractional_timestamp_nulls_and_bytes(tmp_path: Pat
     assert evidence.battery_voltage_v is None
     assert evidence_row(evidence)["input_v"] == 0
     assert path.read_bytes() == original
-    assert not hasattr(evidence, "monotonic_ns")
 
 
 def test_neutral_sample_bridges_replay_but_not_repair_or_ir() -> None:

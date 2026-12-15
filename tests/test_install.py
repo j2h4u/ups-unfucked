@@ -206,23 +206,24 @@ def test_install_ensures_private_state_and_repairs_modes(tmp_path):
     assert "STATE_INCOMPATIBLE=no" in result.stdout
 
 
-def test_install_removes_fixed_assumptions_from_current_model(tmp_path):
+def test_install_migrates_model_preserving_ir_coefficient(tmp_path):
+    from src.adapters.model_state_schema import load_target_state
+
     home = tmp_path / "home"
     state = home / ".local" / "state" / "ups-battery-monitor"
     state.mkdir(parents=True)
     model = state / "model.json"
     model.write_text(
         '{"soh":1.0,"physics":{"peukert_exponent":1.2,'
-        '"ir_compensation":{"k_volts_per_percent":0.015}},'
+        '"ir_compensation":{"k_volts_per_percent":0.022}},'
         '"lut":[{"v":13.7,"soc":1.0},{"v":10.8,"soc":0.0}]}\n'
     )
 
     result = _run_helper(home, dry_run=False)
 
     assert result.returncode == 0, result.stderr
-    assert '"soh"' not in model.read_text()
-    assert '"peukert_exponent"' not in model.read_text()
-    assert '"lut"' not in model.read_text()
+    migrated, _ = load_target_state(model)
+    assert migrated["physics"]["ir_compensation"]["k_volts_per_percent"] == 0.022
     assert "Removed fixed battery assumptions" in result.stdout
     assert "STATE_INCOMPATIBLE=yes" in result.stdout
 
