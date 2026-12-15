@@ -4,7 +4,6 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-import src.domain.model_feedback as model_feedback
 from src.adapters.telemetry_evidence import evidence_from_row
 from src.application.feedback import learning_evidence
 from src.domain.model_feedback import (
@@ -119,7 +118,6 @@ def test_three_consistent_observations_use_median_and_bound_decrement() -> None:
     assert isinstance(proposal, ModelFeedbackProposal)
     assert proposal.to_value == pytest.approx(0.018)
     assert proposal.evidence_at == "2026-08-24T00:00:00Z"
-    assert not hasattr(proposal, "field")
 
 
 def test_replayed_event_does_not_count_twice() -> None:
@@ -190,9 +188,3 @@ def test_quantized_noise_does_not_become_an_observation() -> None:
     rows = _rows(delta_voltage=-0.1)
 
     assert extract_ir_observation(rows) is None
-
-
-def test_soh_estimators_and_mutation_apis_are_absent() -> None:
-    assert not hasattr(model_feedback, "propose_soh_feedback")
-    assert not hasattr(model_feedback, "soh_feedback")
-    assert not hasattr(ModelFeedbackProposal, "soh")

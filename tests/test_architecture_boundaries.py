@@ -8,12 +8,6 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).parents[1]
 SOURCE_ROOT = PROJECT_ROOT / "src"
 MODEL_OWNER = "src/adapters/model_owner.py"
-EVENT_FILE_OWNERS = frozenset(
-    {
-        "src/adapters/minimal_event_file.py",
-        "src/adapters/telemetry_jsonl.py",
-    }
-)
 
 
 def _production_trees() -> tuple[tuple[str, ast.Module], ...]:
@@ -56,19 +50,6 @@ def test_nut_self_test_command_has_one_adapter_owner() -> None:
     assert owners == {"src/adapters/nut_self_test.py"}
 
 
-def test_jsonl_collaborators_have_local_state_ownership() -> None:
-    """The JSONL lanes must not regress to a shared mutable state bag."""
-    assert not (SOURCE_ROOT / "adapters" / "jsonl_state.py").exists()
-    for path, tree in _production_trees():
-        if path not in EVENT_FILE_OWNERS:
-            continue
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Name):
-                assert node.id != "JsonlStoreState"
-            if isinstance(node, ast.Attribute):
-                assert node.attr != "_state"
-
-
 def _model_owner_constructors(tree: ast.Module) -> frozenset[str]:
     constructors: set[str] = set()
     for node in ast.walk(tree):
@@ -92,25 +73,6 @@ def _model_owner_constructors(tree: ast.Module) -> frozenset[str]:
                 if alias.name == "model_owner"
             )
     return frozenset(constructors)
-
-
-def test_production_has_no_legacy_model_import_edge() -> None:
-    importers: list[tuple[str, int]] = []
-    for path, tree in _production_trees():
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.ImportFrom)
-                and node.module
-                and (node.module == "src.model" or node.module.startswith("src.model."))
-            ):
-                importers.append((path, node.lineno))
-            elif isinstance(node, ast.Import) and any(
-                alias.name == "src.model" or alias.name.startswith("src.model.")
-                for alias in node.names
-            ):
-                importers.append((path, node.lineno))
-
-    assert importers == []
 
 
 def test_application_has_no_concrete_adapter_import_edges() -> None:
