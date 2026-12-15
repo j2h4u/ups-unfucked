@@ -14,7 +14,6 @@ import src.adapters.nut_self_test as nut_self_test
 import src.application.feedback as feedback_plan
 import src.monitor as monitor
 import src.runtime_repository as runtime_repository
-from src.adapters.minimal_event_file import sample
 from src.adapters.telemetry_evidence import evidence_from_row
 from src.adapters.telemetry_jsonl import TelemetryJsonlWriter
 from src.application.safety import SafetyPublication, make_safety_publication
@@ -27,6 +26,7 @@ from src.runtime_feedback import RuntimeFeedback
 from src.runtime_repository import RuntimeRepository
 from src.virtual_ups_exporter import PollPublicationContext
 from tests.repository_wait import wait_idle
+from tests.telemetry_sample import sample
 
 
 class _Telemetry:

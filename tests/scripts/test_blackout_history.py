@@ -3,7 +3,8 @@ from pathlib import Path
 
 import pytest
 
-from src.adapters.minimal_event_file import encode, sample
+from src.adapters.minimal_event_file import encode
+from tests.telemetry_sample import sample
 
 
 def _script():

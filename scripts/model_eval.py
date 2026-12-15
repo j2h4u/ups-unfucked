@@ -64,14 +64,14 @@ def _history(path: Path) -> dict[str, str]:
 
 
 def _valid(row: TelemetrySample) -> bool:
-    voltage, load = row["battery_v"], row["load_pct"]
+    battery_v, load_pct = row["battery_v"], row["load_pct"]
     return (
-        voltage is not None
-        and math.isfinite(voltage)
-        and voltage > 0
-        and load is not None
-        and math.isfinite(load)
-        and 0 < load <= 100
+        battery_v is not None
+        and math.isfinite(battery_v)
+        and battery_v > 0
+        and load_pct is not None
+        and math.isfinite(load_pct)
+        and 0 < load_pct <= 100
     )
 
 

@@ -5,12 +5,13 @@ from pathlib import Path
 import pytest
 
 from scripts import model_eval
-from src.adapters.minimal_event_file import TelemetrySample, encode, sample
+from src.adapters.minimal_event_file import TelemetrySample, encode
 from src.adapters.model_state_schema import canonical_json, fresh_target_state
 from src.battery_math.lut import LutPoint
 from src.battery_math.peukert import PeukertParameters, runtime_minutes
 from src.domain.model_feedback import IRObservation
 from src.domain.values import FrozenModelSnapshot
+from tests.telemetry_sample import sample
 
 
 def test_project_uses_load_compensated_voltage_and_peukert() -> None:
