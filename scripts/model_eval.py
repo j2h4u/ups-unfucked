@@ -29,6 +29,7 @@ class Pair:
     end: datetime
     origin: TelemetrySample
     target: TelemetrySample
+    samples: tuple[TelemetrySample, ...] = ()
 
 
 def _time(row: TelemetrySample) -> datetime:
@@ -86,7 +87,7 @@ def _pair(rows: list[TelemetrySample]) -> Pair | None:
     )
     if target is None or (_time(target) - _time(origin)).total_seconds() > 311:
         return None
-    return Pair(start, _time(rows[-1]), origin, target)
+    return Pair(start, _time(rows[-1]), origin, target, tuple(prefix[: prefix.index(target) + 1]))
 
 
 def _pairs(
@@ -131,7 +132,17 @@ def project(
     snapshot: FrozenModelSnapshot,
     elapsed_seconds: float = 300,
 ) -> float:
-    correction = k * (load - snapshot.ir_reference_load_percent)
+    return _project_loads(voltage, (load, load), [(load, elapsed_seconds)], k, snapshot)
+
+
+def _project_loads(
+    voltage: float,
+    endpoint_loads: tuple[float, float],
+    intervals: list[tuple[float, float]],
+    k: float,
+    snapshot: FrozenModelSnapshot,
+) -> float:
+    correction = k * (endpoint_loads[0] - snapshot.ir_reference_load_percent)
     soc = soc_from_voltage(voltage + correction, snapshot.lut)
     parameters = PeukertParameters(
         snapshot.rated_capacity_ah,
@@ -139,8 +150,11 @@ def project(
         snapshot.nominal_voltage_v,
         snapshot.nominal_power_watts,
     )
-    full_minutes = runtime_minutes(1.0, load, parameters)
-    future = max(0.0, soc - elapsed_seconds / 60.0 / full_minutes)
+    drain = sum(
+        seconds / 60.0 / runtime_minutes(1.0, load, parameters) for load, seconds in intervals
+    )
+    future = max(0.0, soc - drain)
+    correction = k * (endpoint_loads[1] - snapshot.ir_reference_load_percent)
     for upper, lower in zip(snapshot.lut, snapshot.lut[1:], strict=False):
         if upper.soc >= future >= lower.soc:
             fraction = (future - lower.soc) / (upper.soc - lower.soc)
@@ -150,7 +164,7 @@ def project(
     ) - correction
 
 
-def _errors(pair: Pair, snapshot: FrozenModelSnapshot, k: float) -> float:
+def _errors(pair: Pair, snapshot: FrozenModelSnapshot, k: float, mode: str = "constant") -> float:
     voltage, load, target = (
         pair.origin["battery_v"],
         pair.origin["load_pct"],
@@ -158,7 +172,27 @@ def _errors(pair: Pair, snapshot: FrozenModelSnapshot, k: float) -> float:
     )
     assert voltage is not None and load is not None and target is not None
     elapsed = (_time(pair.target) - _time(pair.origin)).total_seconds()
-    return abs(project(voltage, load, k, snapshot, elapsed) - target)
+    if mode == "constant":
+        projection = project(voltage, load, k, snapshot, elapsed)
+    else:
+        samples = pair.samples
+        origin_index = samples.index(pair.origin)
+        selected = samples[: origin_index + 1] if mode == "causal" else samples[origin_index:]
+        intervals = [
+            (a["load_pct"], (_time(b) - _time(a)).total_seconds())
+            for a, b in zip(selected, selected[1:], strict=False)
+        ]
+        assert intervals and all(value is not None for value, _ in intervals)
+        loads = [(float(value), seconds) for value, seconds in intervals if value is not None]
+        if mode == "causal":
+            duration = sum(seconds for _, seconds in loads)
+            target_load = sum(value * seconds for value, seconds in loads) / duration
+            loads = [(value, seconds * elapsed / duration) for value, seconds in loads]
+        else:
+            target_load = pair.target["load_pct"]
+            assert target_load is not None
+        projection = _project_loads(voltage, (load, target_load), loads, k, snapshot)
+    return abs(projection - target)
 
 
 def evaluate(state_dir: Path) -> str:
@@ -171,7 +205,8 @@ def evaluate(state_dir: Path) -> str:
         f"Saved k: {snapshot.ir_k_v_per_pp:.3f} V per load percentage point.",
         f"Eligible closed blackouts: {len(pairs)}; exclusions: {dict(counts)}",
     ]
-    scores: list[tuple[float, float, float]] = []
+    modes = ("constant", "causal", "replay")
+    scores: dict[str, list[tuple[float, float, float]]] = {mode: [] for mode in modes}
     for index, pair in enumerate(pairs):
         origin, target = pair.origin["battery_v"], pair.target["battery_v"]
         assert origin is not None and target is not None
@@ -181,45 +216,46 @@ def evaluate(state_dir: Path) -> str:
             f"load={pair.origin['load_pct']}% target_load={pair.target['load_pct']}%"
         )
         if not index:
-            lines.append(
-                f"{context} training only "
-                f"absolute error V persistence={abs(origin - target):.3f} "
-                f"saved={_errors(pair, snapshot, snapshot.ir_k_v_per_pp):.3f}"
-            )
+            lines.append(f"{context} training only")
             continue
         training = [earlier for earlier in pairs[:index] if earlier.end < pair.start]
         if len(training) != index:
             raise ValueError("overlapping episodes would leak future evidence")
-        best = min(
-            GRID,
-            key=lambda k: (
-                round(mean(_errors(p, snapshot, k) for p in training), 10),
-                abs(k - DEFAULT_IR_K_V_PER_PP),
-                k,
-            ),
-        )
-        score = (
-            abs(origin - target),
-            _errors(pair, snapshot, snapshot.ir_k_v_per_pp),
-            _errors(pair, snapshot, best),
-        )
-        scores.append(score)
-        lines.append(
-            f"{context} k={best:.3f} "
-            f"absolute error V persistence={score[0]:.3f} saved={score[1]:.3f} fitted={score[2]:.3f}"
-        )
-    if scores:
-        averages = [mean(row[i] for row in scores) for i in range(3)]
-        lines.append(
-            f"Common held-out events: {len(scores)}; MAE V persistence={averages[0]:.3f} "
-            f"saved={averages[1]:.3f} fitted={averages[2]:.3f}"
-        )
+        lines.append(context)
+        for mode in modes:
+            best = min(
+                GRID,
+                key=lambda k: (
+                    round(mean(_errors(p, snapshot, k, mode) for p in training), 10),
+                    abs(k - DEFAULT_IR_K_V_PER_PP),
+                    k,
+                ),
+            )
+            score = (
+                abs(origin - target),
+                _errors(pair, snapshot, snapshot.ir_k_v_per_pp, mode),
+                _errors(pair, snapshot, best, mode),
+            )
+            scores[mode].append(score)
+            lines.append(
+                f"  {mode} k={best:.3f} absolute error V persistence={score[0]:.3f} "
+                f"saved={score[1]:.3f} fitted={score[2]:.3f}"
+            )
+    if scores["constant"]:
+        for mode in modes:
+            averages = [mean(row[i] for row in scores[mode]) for i in range(3)]
+            lines.append(
+                f"Common held-out events: {len(scores[mode])}; {mode} MAE V "
+                f"persistence={averages[0]:.3f} saved={averages[1]:.3f} fitted={averages[2]:.3f}"
+            )
     else:
         lines.append(
             "Insufficient data: at least two eligible events are needed for held-out evaluation."
         )
     lines.append(
-        "Limitations: constant origin load, current model snapshot applied retrospectively; "
+        "Limitations: causal forecast assumes the first-minute load distribution continues; "
+        "replay uses future measured load and is not a forecast. "
+        "Current model snapshot applied retrospectively; "
         "no capacity inference or automatic changes. Voltage readings are quantized; "
         "grid differences below 0.1 V do not identify k."
     )

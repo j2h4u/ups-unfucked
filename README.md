@@ -18,11 +18,11 @@ compact and honest.
   it does not infer outage origin. History is derived from the raw telemetry and is not the evidence
   source.
 - For an offline experiment, run `just model-eval` or `just model-eval /path/to/state`. It is
-  read-only and compares one eligible sample per confirmed completed natural outage, from about
-  the first minute through the sixth minute of discharge. Compare unchanged voltage, the current
-  physics projection at constant load, and a `k` value selected only on earlier outages; evaluate
-  voltage error, not minutes of runtime. This experiment does not calibrate the model or change
-  daemon behavior.
+  read-only and scores voltage five minutes ahead, once per eligible outage after its first minute.
+  Compare holding the initial load fixed with extrapolating the first minute’s time-weighted
+  Peukert drain and mean load. A separate replay uses actual loads over each interval and at the
+  endpoint; it is not a forecast. Each mode compares the saved `k` with one fitted only on earlier
+  outages. No runtime minutes are scored and no settings are changed.
 - Runtime JSON contracts are typed and documented beside their codecs in
   `minimal_event_file.py`, `battery_history.py`, and `model_state_schema.py`; decoding validates
   untrusted file contents before the daemon uses them.
