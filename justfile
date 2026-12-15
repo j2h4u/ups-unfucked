@@ -32,9 +32,13 @@ typecheck:
 test:
     uv run pytest
 
+# Run the external NUT scenarios and require their dependencies.
+e2e:
+    UPS_REQUIRE_NUT=1 uv run pytest -m e2e
+
 # Tests with the CI CRAP gate. Coverage is an input to CRAP, not an independent target.
 test-quality:
-    uv run pytest --cov=src --crap --crap-threshold=30
+    UPS_REQUIRE_NUT=1 uv run pytest --cov=src --crap --crap-threshold=30
     uv run python scripts/check_crap.py --threshold 30
 
 # Auto-fix formatting and lint

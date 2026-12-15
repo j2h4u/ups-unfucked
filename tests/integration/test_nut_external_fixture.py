@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -18,11 +19,16 @@ from unittest.mock import Mock
 
 import pytest
 
+from src.adapters.model_owner import ModelOwner
 from src.application.safety import SafetyInputs, calculate_safety
 from src.domain.values import BlackoutKind
 from src.monitor import MonitorDaemon, RuntimeClocks, RuntimeDependencies
 from src.monitor_config import Config
+from src.runtime_repository import RuntimeRepository
 from src.virtual_ups_exporter import PollPublicationContext, VirtualUpsExporter
+from tests.repository_wait import wait_idle
+from tests.test_runtime_cutover import _observation as physical_observation
+from tests.test_runtime_cutover import _Telemetry
 from tests.test_safety_freshness import _observation, _snapshot
 
 WAIT_SECONDS = 8.0
@@ -311,6 +317,8 @@ def _free_port() -> int:
 def nut_sandbox(tmp_path: Path) -> Iterator[NutSandbox]:
     binaries = _discover_binaries()
     if binaries is None:
+        if os.environ.get("UPS_REQUIRE_NUT") == "1":
+            pytest.fail("NUT external fixture binaries are unavailable")
         pytest.skip("NUT external fixture binaries are unavailable")
     versions = {
         name: _version(binary)
@@ -327,12 +335,78 @@ def nut_sandbox(tmp_path: Path) -> Iterator[NutSandbox]:
         if version is None or version < (2, 8, 0)
     }
     if unsupported:
+        if os.environ.get("UPS_REQUIRE_NUT") == "1":
+            pytest.fail(f"external fixture requires NUT >= 2.8.0; observed versions: {versions}")
         pytest.skip(f"external fixture requires NUT >= 2.8.0; observed versions: {versions}")
     sandbox = NutSandbox(tmp_path / "nut-fixture", binaries, _free_port())
     try:
         yield sandbox
     finally:
         sandbox.close()
+
+
+def _e2e_daemon(sandbox: NutSandbox, observations: tuple) -> MonitorDaemon:
+    config = Config(model_dir=sandbox.root, ema_window_sec=1)
+    model = ModelOwner.open_runtime(sandbox.root / "model.json", create_if_missing=True)
+    exporter = VirtualUpsExporter(virtual_ups_path=sandbox.data_file)
+    repository = RuntimeRepository(
+        config,
+        model,
+        on_error=lambda error: exporter.record_channel_error("storage", error),
+        clear_error=lambda: exporter.clear_channel_error("storage"),
+        restore_recharge=exporter.restore_recharge_start,
+    )
+    return MonitorDaemon(
+        config, RuntimeDependencies(_Telemetry(observations), model, exporter, repository)
+    )
+
+
+@pytest.mark.e2e
+def test_e2e_outage_is_recorded_and_virtual_status_recovers(nut_sandbox: NutSandbox) -> None:
+    observations = tuple(
+        physical_observation(
+            status, charge, monotonic_ns=index * 1_000_000_000, wall_offset_sec=index
+        )
+        for index, (status, charge) in enumerate([("OL", 100), ("OB DISCHRG", 95), ("OL CHRG", 95)])
+    )
+    daemon = _e2e_daemon(nut_sandbox, observations)
+    daemon.start()
+    try:
+        daemon.poll_once()
+        nut_sandbox.write_config()
+        nut_sandbox.start_driver()
+        nut_sandbox.start_server()
+        nut_sandbox.wait_for(lambda: nut_sandbox.status() == "OL", "initial virtual OL")
+        daemon.poll_once()
+        nut_sandbox.wait_for(lambda: nut_sandbox.status() == "OB DISCHRG", "virtual OB")
+        daemon.poll_once()
+        nut_sandbox.wait_for(lambda: nut_sandbox.status() == "OL", "recovered virtual OL")
+        assert wait_idle(daemon._repository, 3)
+    finally:
+        daemon.shutdown()
+    history = nut_sandbox.root / "history.jsonl"
+    assert [json.loads(row)["kind"] for row in history.read_text().splitlines()] == ["blackout"]
+
+
+@pytest.mark.e2e
+def test_e2e_low_reserve_reaches_safe_shutdown(nut_sandbox: NutSandbox) -> None:
+    low = replace(physical_observation("OB DISCHRG", 1), battery_voltage_v=10.0)
+    daemon = _e2e_daemon(nut_sandbox, (low,))
+    daemon.start()
+    try:
+        daemon.poll_once()
+        nut_sandbox.write_config()
+        nut_sandbox.start_driver()
+        nut_sandbox.start_server()
+        nut_sandbox.wait_for(
+            lambda: nut_sandbox.status() == "OB DISCHRG LB", "calculated virtual OB LB"
+        )
+        nut_sandbox.start_monitor()
+        nut_sandbox.wait_for(nut_sandbox.shutdown_marker.exists, "safe shutdown marker")
+        assert nut_sandbox.shutdown_marker.read_text() == "shutdown-called\n"
+        assert nut_sandbox.powerdown_flag.exists()
+    finally:
+        daemon.shutdown()
 
 
 def test_dev_ol_then_file_removed_and_driver_dead_is_not_fresh_ol(
