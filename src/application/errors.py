@@ -7,3 +7,7 @@ class StoragePortError(RuntimeError):
 
 class StoragePortCorruption(StoragePortError):
     """Durable evidence is structurally corrupt and cannot be assessed."""
+
+
+class UncertainAppendError(OSError):
+    """An append failed and its rollback could not be confirmed."""

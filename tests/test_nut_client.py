@@ -40,7 +40,8 @@ class TestNUTClientCommunication:
 
     def test_default_connection_uses_ipv4_loopback(self, mock_nut_socket):
         client = NUTClient()
-        client.connect()
+        mock_nut_socket.recv.return_value = LIST_VAR_RESPONSE.encode()
+        client.get_ups_vars()
         mock_nut_socket.connect.assert_called_once_with(("127.0.0.1", 3493))
         assert client.host == "localhost"
 
@@ -50,7 +51,8 @@ class TestNUTClientCommunication:
     )
     def test_connect_preserves_configured_host_identity(self, mock_nut_socket, host, destination):
         client = NUTClient(host=host, port=3494)
-        client.connect()
+        mock_nut_socket.recv.return_value = LIST_VAR_RESPONSE.encode()
+        client.get_ups_vars()
         mock_nut_socket.connect.assert_called_once_with((destination, 3494))
         assert client.host == host
 
@@ -79,6 +81,27 @@ class TestNUTClientCommunication:
         client = NUTClient()
         with pytest.raises(socket.error):
             client.get_ups_vars()
+        mock_nut_socket.close.assert_called_once()
+
+    def test_setup_failure_closes_socket(self, mock_nut_socket):
+        mock_nut_socket.settimeout.side_effect = OSError("setup failed")
+        with pytest.raises(OSError, match="setup failed"):
+            NUTClient().get_ups_vars()
+        mock_nut_socket.close.assert_called_once()
+
+    def test_late_response_fails_and_next_call_uses_new_socket(self):
+        first, second = MagicMock(), MagicMock()
+        first.recv.return_value = second.recv.return_value = LIST_VAR_RESPONSE.encode()
+        with (
+            patch("src.nut_client.socket.socket", side_effect=[first, second]),
+            patch("src.nut_client.time.monotonic", side_effect=[0, 0, 0, 0, 3, 4, 4, 4, 4, 4]),
+        ):
+            client = NUTClient(timeout=2)
+            with pytest.raises(socket.timeout):
+                client.get_ups_vars()
+            assert client.get_ups_vars()["ups.status"] == "OL"
+        first.close.assert_called_once()
+        second.close.assert_called_once()
 
 
 class TestListVar:

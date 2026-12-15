@@ -146,7 +146,9 @@ def recover(state, virtual, now, boot_id):
             return
         marker.unlink()
         _sync_directory(state)
-    except (OSError, UnicodeError, ValueError, subprocess.SubprocessError):
+    except (UnicodeError, ValueError):
+        print("UPS RTC invalid attempt marker", flush=True)
+    except (OSError, subprocess.SubprocessError):
         return
 
 
@@ -200,23 +202,33 @@ def main():
     ) as process:
         assert process.stdout is not None
         pending = b""
+        deadline = time.monotonic() + 10
         while process.poll() is None:
-            ready, _, _ = select.select([process.stdout], [], [], 10)
-            if not ready:
+            remaining = max(0, deadline - time.monotonic())
+            ready, _, _ = select.select([process.stdout], [], [], remaining)
+            if time.monotonic() >= deadline:
                 recover(STATE, VIRTUAL, time.time(), boot_id)
+                deadline = time.monotonic() + 10
+            if not ready:
                 continue
             try:
                 pending += os.read(process.stdout.fileno(), 65536)
-                while b"\n" in pending:
-                    line, pending = pending.split(b"\n", 1)
+            except OSError as error:
+                print(f"UPS RTC watcher error: {error}", flush=True)
+                continue
+            while b"\n" in pending:
+                line, pending = pending.split(b"\n", 1)
+                try:
                     record = json.loads(line)
+                    if not isinstance(record, dict):
+                        raise ValueError("journal record is not an object")
                     now = time.time()
                     if is_shutdown(record, boot_id, time.monotonic()) and telemetry_loss(
                         VIRTUAL, now
                     ):
                         attempt(STATE, WAKE, boot_id, now)
-            except (OSError, ValueError, json.JSONDecodeError) as error:
-                print(f"UPS RTC watcher error: {error}", flush=True)
+                except (OSError, ValueError, TypeError) as error:
+                    print(f"UPS RTC watcher error: {error}", flush=True)
     return process.returncode or 1
 
 

@@ -30,7 +30,6 @@ from src.virtual_ups_exporter import (
     RechargeEtaEstimator,
     SafetyPublicationError,
     VirtualUpsExporter,
-    _adjust_previous_timer,
     _atomic_write_text,
     _run_with_deadline,
 )
@@ -543,6 +542,7 @@ def test_freshness_tracker_cold_start_expires_without_physical_publication() -> 
     expired = tracker.evaluate(40.0, last_error=None, has_current_publication=False)
     assert expired.state == PublicationFreshnessState.STALE_FAILED
     assert expired.reason == "no_physical_publication_before_cold_start_deadline"
+    assert tracker.state == PublicationFreshnessState.TEMPORARILY_UNAVAILABLE
 
 
 def test_freshness_tracker_tracks_previous_file_and_current_recovery() -> None:
@@ -1147,12 +1147,143 @@ def test_nested_deadline_does_not_extend_outer_alarm() -> None:
         assert restored_timer == (0.0, 0.0)
 
 
-def test_periodic_timer_adjustment_advances_to_next_tick() -> None:
-    remaining, interval, expired = _adjust_previous_timer((0.05, 0.04), 0.11)
+def test_nested_blocked_operation_obeys_outer_deadline() -> None:
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match="outer"):
+        _run_with_deadline(
+            lambda: _run_with_deadline(
+                lambda: time.sleep(0.4), deadline_s=0.3, operation_name="inner"
+            ),
+            deadline_s=0.05,
+            operation_name="outer",
+        )
+    assert time.monotonic() - started < 0.2
 
-    assert remaining == pytest.approx(0.02)
-    assert interval == pytest.approx(0.04)
-    assert not expired
+
+def test_returning_earlier_alarm_preserves_inner_deadline() -> None:
+    previous_handler = signal.getsignal(signal.SIGALRM)
+    previous_timer = signal.getitimer(signal.ITIMER_REAL)
+    seen = []
+    try:
+        signal.signal(signal.SIGALRM, lambda *_: seen.append(True))
+        signal.setitimer(signal.ITIMER_REAL, 0.02)
+        with pytest.raises(TimeoutError, match="inner"):
+            _run_with_deadline(lambda: time.sleep(0.2), deadline_s=0.05, operation_name="inner")
+        assert seen == [True]
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_handler)
+        signal.setitimer(signal.ITIMER_REAL, *previous_timer)
+
+
+@pytest.mark.parametrize("ignored", [False, True])
+def test_returning_earlier_alarm_is_not_delivered_twice(ignored: bool) -> None:
+    previous_handler = signal.getsignal(signal.SIGALRM)
+    previous_timer = signal.getitimer(signal.ITIMER_REAL)
+    seen = []
+    try:
+        handler = signal.SIG_IGN if ignored else lambda *_: seen.append(True)
+        signal.signal(signal.SIGALRM, handler)
+        signal.setitimer(signal.ITIMER_REAL, 0.01)
+        _run_with_deadline(lambda: time.sleep(0.04), deadline_s=0.2, operation_name="inner")
+        assert seen == ([] if ignored else [True])
+        assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_handler)
+        signal.setitimer(signal.ITIMER_REAL, *previous_timer)
+
+
+def test_periodic_earlier_alarm_remains_active_during_operation() -> None:
+    previous_handler = signal.getsignal(signal.SIGALRM)
+    previous_timer = signal.getitimer(signal.ITIMER_REAL)
+    seen = []
+    try:
+        signal.signal(signal.SIGALRM, lambda *_: seen.append(True))
+        signal.setitimer(signal.ITIMER_REAL, 0.01, 0.02)
+        _run_with_deadline(lambda: time.sleep(0.065), deadline_s=0.2, operation_name="inner")
+        assert len(seen) >= 3
+        assert signal.getitimer(signal.ITIMER_REAL)[1] == pytest.approx(0.02)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_handler)
+        signal.setitimer(signal.ITIMER_REAL, *previous_timer)
+
+
+def test_periodic_alarm_does_not_extend_nested_outer_deadline() -> None:
+    previous_handler = signal.getsignal(signal.SIGALRM)
+    previous_timer = signal.getitimer(signal.ITIMER_REAL)
+    seen = []
+    try:
+        signal.signal(signal.SIGALRM, lambda *_: seen.append(True))
+        signal.setitimer(signal.ITIMER_REAL, 0.02, 0.02)
+        with pytest.raises(TimeoutError, match="outer"):
+            _run_with_deadline(
+                lambda: _run_with_deadline(
+                    lambda: time.sleep(0.14), deadline_s=0.2, operation_name="inner"
+                ),
+                deadline_s=0.08,
+                operation_name="outer",
+            )
+        assert len(seen) >= 2
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_handler)
+        signal.setitimer(signal.ITIMER_REAL, *previous_timer)
+
+
+def test_deadline_install_failure_does_not_leave_owner(monkeypatch) -> None:
+    from src.virtual_ups_exporter import deadline
+
+    original = signal.signal
+    with monkeypatch.context() as patch:
+        patch.setattr(signal, "signal", lambda *_: (_ for _ in ()).throw(OSError("install")))
+        with pytest.raises(OSError, match="install"):
+            _run_with_deadline(lambda: None, deadline_s=0.2, operation_name="test")
+    assert signal.signal is original
+    assert deadline._owner is None
+    _run_with_deadline(lambda: None, deadline_s=0.2, operation_name="test")
+
+
+def test_deadline_cleanup_failure_does_not_mask_primary(monkeypatch) -> None:
+    from src.virtual_ups_exporter import deadline
+
+    original_handler = signal.getsignal(signal.SIGALRM)
+    original_timer = signal.getitimer(signal.ITIMER_REAL)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(deadline._AlarmOwner, "restore", lambda *_args, **_kw: 1 / 0)
+            with pytest.raises(ValueError, match="primary") as failure:
+                _run_with_deadline(
+                    lambda: (_ for _ in ()).throw(ValueError("primary")),
+                    deadline_s=0.2,
+                    operation_name="test",
+                )
+        assert "Cannot restore publication alarm" in failure.value.__notes__[0]
+        assert deadline._owner is None
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, original_handler)
+        signal.setitimer(signal.ITIMER_REAL, *original_timer)
+
+
+def test_deadline_cleanup_failure_is_not_hidden_by_caller_exception(monkeypatch) -> None:
+    from src.virtual_ups_exporter import deadline
+
+    original_handler = signal.getsignal(signal.SIGALRM)
+    original_timer = signal.getitimer(signal.ITIMER_REAL)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(deadline._AlarmOwner, "restore", lambda *_args, **_kw: 1 / 0)
+            try:
+                raise ValueError("unrelated")
+            except ValueError:
+                with pytest.raises(ZeroDivisionError):
+                    _run_with_deadline(lambda: None, deadline_s=0.2, operation_name="test")
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, original_handler)
+        signal.setitimer(signal.ITIMER_REAL, *original_timer)
 
 
 def test_nested_deadline_restores_handler_after_inner_exception() -> None:

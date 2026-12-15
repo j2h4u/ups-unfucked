@@ -65,6 +65,17 @@ def test_history_append_refuses_incomplete_tail(tmp_path: Path) -> None:
     assert path.read_text() == '{"kind":'
 
 
+def test_failed_history_rollback_reports_uncertain_commit(tmp_path: Path, monkeypatch) -> None:
+    history = BatteryHistory(tmp_path / "history.jsonl")
+
+    def fail(_fd: int) -> None:
+        raise OSError("sync failed")
+
+    monkeypatch.setattr(os, "fsync", fail)
+    with pytest.raises(OSError, match="rollback is uncertain"):
+        history._append({"kind": "new"})
+
+
 def _observation(status: str, battery_pct: float | None, offset: int) -> PhysicalObservation:
     return PhysicalObservation(
         monotonic_ns=offset * 1_000_000_000,
@@ -90,7 +101,7 @@ def test_episode_summary_classifies_natural_depth_and_efc() -> None:
         {"at": "2026-08-22T00:00:20Z", "status": "OL CHRG", "battery_pct": 80.0},
     ]
 
-    assert summarize_episode(rows) == {
+    assert summarize_episode(rows, physical_kind=BlackoutKind.BLACKOUT_REAL) == {
         "kind": "blackout",
         "at": "2026-08-22T00:00:00Z",
         "duration_s": 20,
@@ -106,7 +117,7 @@ def test_episode_uses_pre_blackout_charge_as_depth_baseline() -> None:
         {"at": "2026-08-22T00:00:11Z", "status": "OL CHRG", "battery_pct": 96.0},
     ]
 
-    assert summarize_episode(rows) == {
+    assert summarize_episode(rows, physical_kind=BlackoutKind.BLACKOUT_REAL) == {
         "kind": "blackout",
         "at": "2026-08-22T00:00:01Z",
         "duration_s": 10,
@@ -124,7 +135,7 @@ def test_charge_drop_before_ob_is_part_of_blackout_depth() -> None:
         {"at": "2026-09-03T22:44:08Z", "status": "OL CHRG", "battery_pct": 99.0},
     ]
 
-    summary = summarize_episode(rows)
+    summary = summarize_episode(rows, physical_kind=BlackoutKind.BLACKOUT_REAL)
 
     assert summary is not None
     assert summary["depth_pct"] == 1.0
@@ -153,7 +164,7 @@ def test_ordinary_ob_with_mains_input_is_not_a_self_test() -> None:
         },
     ]
 
-    summary = summarize_episode(rows)
+    summary = summarize_episode(rows, physical_kind=BlackoutKind.BLACKOUT_REAL)
 
     assert summary is not None
     assert summary["kind"] == "blackout"
@@ -161,7 +172,7 @@ def test_ordinary_ob_with_mains_input_is_not_a_self_test() -> None:
     assert type(summary["duration_s"]) is int
 
 
-def test_mixed_ob_cal_episode_defaults_to_blackout_without_provenance() -> None:
+def test_mixed_ob_cal_episode_uses_explicit_blackout_provenance() -> None:
     rows = [
         {
             "at": "2026-08-22T00:00:00Z",
@@ -183,13 +194,15 @@ def test_mixed_ob_cal_episode_defaults_to_blackout_without_provenance() -> None:
         },
     ]
 
-    assert summarize_episode(rows) == {
+    assert summarize_episode(rows, physical_kind=BlackoutKind.BLACKOUT_REAL) == {
         "kind": "blackout",
         "at": "2026-08-22T00:00:00Z",
         "duration_s": 2,
         "depth_pct": 1.0,
         "efc": 0.01,
     }
+    assert summarize_episode(rows) is None
+    assert summarize_episode(rows, physical_kind=BlackoutKind.UNKNOWN) is None
 
 
 def test_episode_summary_uses_explicit_writer_provenance() -> None:
@@ -280,8 +293,12 @@ def test_history_records_typed_voltage_response_and_comparable_delta(tmp_path: P
             row(8, "OL", 13.0),
         ]
 
-    history.episode(episode(0, early_v=12.9, load_pct=15.0))
-    history.episode(episode(60, early_v=12.7, load_pct=18.0))
+    history.episode(
+        episode(0, early_v=12.9, load_pct=15.0), physical_kind=BlackoutKind.BLACKOUT_REAL
+    )
+    history.episode(
+        episode(60, early_v=12.7, load_pct=18.0), physical_kind=BlackoutKind.BLACKOUT_REAL
+    )
 
     first, second = _rows(tmp_path / "history.jsonl")
     assert first == {
@@ -370,7 +387,7 @@ def test_response_includes_voltage_change_after_status_transition() -> None:
         row(16, "OL", 12.3),
     ]
 
-    summary = summarize_episode(rows)
+    summary = summarize_episode(rows, physical_kind=BlackoutKind.BLACKOUT_REAL)
 
     assert summary is not None
     assert summary["pre_v"] == 13.6
@@ -408,7 +425,8 @@ def test_response_uses_single_pre_event_voltage_sample() -> None:
             row(1, "OB DISCHRG", 98.0, voltage=13.2),
             row(2, "OB DISCHRG", 97.0, voltage=13.1),
             row(3, "OL", 100.0, voltage=13.1),
-        ]
+        ],
+        physical_kind=BlackoutKind.BLACKOUT_REAL,
     )
 
     assert summary is not None
@@ -444,7 +462,8 @@ def test_response_metrics_remain_independent_without_pre_event_voltage() -> None
             row(1, "OB DISCHRG", 98.0, 13.2),
             row(2, "OB DISCHRG", 97.0, 13.1),
             row(3, "OL", 100.0, None),
-        ]
+        ],
+        physical_kind=BlackoutKind.BLACKOUT_REAL,
     )
 
     assert summary is not None

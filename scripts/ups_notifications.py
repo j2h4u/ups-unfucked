@@ -30,6 +30,8 @@ def _reserve(event: str, identity: str) -> bool:
             state = json.loads(state_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             state = {}
+        if not isinstance(state, dict):
+            raise ValueError("notification state is not an object")
         boot = BOOT_ID.read_text(encoding="ascii").strip()
         if state.get("current_boot") != boot:
             state.pop("loss", None)
@@ -59,17 +61,19 @@ def _start(event: str, identity: str, message: str) -> None:
         )
 
 
-def observe(event: str) -> None:
+def observe(event: str) -> bool:
     """Record a journal transition without waiting for network delivery."""
     if os.environ.get("UPS_NOTIFICATIONS") != "1":
-        return
+        return True
     try:
         if event == "recovery":
             _reserve(event, "")
         elif event == "loss":
             _start(event, uuid.uuid4().hex, "Потеряна связь с ИБП.")
+        return True
     except (OSError, ValueError):
         print("UPS notification state unavailable", file=sys.stderr, flush=True)
+        return False
 
 
 def _status() -> str:

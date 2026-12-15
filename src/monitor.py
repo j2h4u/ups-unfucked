@@ -15,7 +15,6 @@ from typing import Protocol
 
 from src.adapters.model_owner import ModelOwner
 from src.adapters.nut_telemetry import NutTelemetry
-from src.application.feedback import QUICK_SELF_TEST_ATTRIBUTION_WINDOW_S
 from src.application.model_port import ModelSnapshotPort
 from src.application.ports import PhysicalTelemetryPort
 from src.application.publication_freshness import telemetry_loss_grace_s
@@ -23,20 +22,19 @@ from src.application.runtime_errors import RuntimeErrorBoundary
 from src.application.safety import (
     SafetyCalculation,
     SafetyInputs,
-    SafetyLatch,
     SafetyPublication,
     calculate_safety,
     conservative_safety_kind,
     make_safety_publication,
 )
-from src.domain.lifecycle import classify_physical_observation
+from src.application.self_test_attribution import SelfTestAttribution
 from src.domain.values import (
     BlackoutKind,
     FrozenModelSnapshot,
     PhysicalObservation,
 )
 from src.ema_filter import EMAFilter
-from src.latch_storage import read_latch, save_latch
+from src.latch_storage import LatchCheckpoint
 from src.monitor_config import Config, ConfigError, configure_logging
 from src.nut_client import NUTClient
 from src.runtime_repository import RuntimeRepository as MemoryRepository
@@ -97,6 +95,7 @@ class PollPublisher(Protocol):
         *,
         now: float | None = None,
         invalidate_reserve: bool = False,
+        observation: PhysicalObservation | None = None,
     ) -> object: ...
 
     @property
@@ -165,33 +164,29 @@ class MonitorDaemon:
         self._monotonic_clock = clocks.monotonic
         self._sleeper = clocks.sleep
         self._notifier = clocks.notify
-        self._latch_path = latch_path
-        self._latch = self._read_latch()
-        self._saved_latch = self._latch
+        self._checkpoint = LatchCheckpoint(latch_path)
+        self._latch = self._checkpoint.initial
         self._raw_low_since: float | None = None
-        self._running = False
-        self._started = False
+        self._running: bool | None = None
         self._closed = False
-        self._fatal_error: SafetyPublicationError | None = None
         self._poll_unavailable: bool | None = None
         self._last_self_test_check_date: date | None = None
         self._first_valid_observation_monotonic_ns: int | None = None
-        self._pending_self_test_until: float | None = None
+        self._attribution = SelfTestAttribution()
         self._self_test_dispatch = SelfTestDispatch(self._monotonic_clock)
-        self._episode_kind: BlackoutKind | None = None
         self._poll_generation = 0
 
     def start(self) -> None:
-        if self._started:
+        if self._running is not None:
             return
-        self._started = True
         self._running = True
         self._repository.start()
 
     def poll_once(self) -> PollResult:
         """Read, calculate, publish safety, then append raw telemetry."""
         started = self._monotonic_clock()
-        self._poll_generation += 1
+        with self._self_test_dispatch.lock:
+            self._poll_generation += 1
         observation = self._telemetry.read()
         snapshot = self._model.current_snapshot()
         self._collect_self_test_result()
@@ -262,7 +257,7 @@ class MonitorDaemon:
             self._poll_unavailable = False
 
         self._latch = calculation.next_latch
-        self._saved_latch = save_latch(self._latch_path, self._latch, self._saved_latch)
+        self._checkpoint.save_if_changed(self._latch)
         self._retain_observation(observation, physical_kind)
         return PollResult(observation, snapshot, calculation, publication)
 
@@ -270,9 +265,6 @@ class MonitorDaemon:
         self, observation: PhysicalObservation, physical_kind: BlackoutKind, *, valid: bool = True
     ) -> None:
         self._repository.observe(observation, physical_kind, self._poll_generation, valid)
-
-    def _read_latch(self) -> SafetyLatch:
-        return read_latch(self._latch_path)
 
     def _maybe_run_quick_self_test(
         self,
@@ -310,17 +302,19 @@ class MonitorDaemon:
         if not self._self_test_allowed(generation):
             return
         self._self_test_dispatch.start(
-            lambda: _run_quick_self_test(lambda: self._self_test_allowed(generation)),
+            lambda: _run_quick_self_test(
+                lambda: self._self_test_dispatch.admit(lambda: self._self_test_allowed(generation))
+            ),
         )
 
     def _collect_self_test_result(self) -> None:
         completed = self._self_test_dispatch.collect()
         if completed is not None:
-            self._pending_self_test_until = completed + QUICK_SELF_TEST_ATTRIBUTION_WINDOW_S
+            self._attribution.success(completed)
 
     def _self_test_allowed(self, generation: int) -> bool:
         return (
-            self._running
+            self._running is True
             and generation == self._poll_generation
             and self._repository.learning_allowed
         )
@@ -333,55 +327,37 @@ class MonitorDaemon:
         return observation.monotonic_ns - first >= horizon_ns
 
     def _classify_physical_observation(self, observation: PhysicalObservation) -> BlackoutKind:
-        """Classify a poll and retain one causal kind for its battery episode."""
-        flags = frozenset(observation.raw_status.split())
-        if {"OB", "CAL"}.intersection(flags):
-            self._self_test_dispatch.attribution_allowed = False
-            if "OB" in flags and (
-                observation.input_voltage_v is None or observation.input_voltage_v <= 0
-            ):
-                self._pending_self_test_until = None
-                self._episode_kind = BlackoutKind.BLACKOUT_REAL
-            if self._episode_kind is None:
-                now = self._monotonic_clock()
-                if (
-                    "CAL" in flags
-                    and self._pending_self_test_until is not None
-                    and now <= self._pending_self_test_until
-                ):
-                    self._episode_kind = BlackoutKind.BLACKOUT_TEST
-                    self._pending_self_test_until = None
-                else:
-                    self._pending_self_test_until = None
-                    self._episode_kind = BlackoutKind.BLACKOUT_REAL
-            return classify_physical_observation(observation, attributed_kind=self._episode_kind)
-        if "OL" in flags:
-            self._episode_kind = None
-        if self._pending_self_test_until is not None and self._monotonic_clock() > (
-            self._pending_self_test_until
-        ):
-            self._pending_self_test_until = None
-        return classify_physical_observation(observation)
+        kind, revoke = self._attribution.observe(observation)
+        if revoke:
+            self._self_test_dispatch.revoke()
+        return kind
 
     def run(self) -> None:
         """Poll once per monotonic second; secondary failures never create a second path."""
-        self.start()
-        next_deadline = self._monotonic_clock()
-        ready_sent = False
+        primary: BaseException | None = None
         try:
+            self.start()
+            next_deadline = self._monotonic_clock()
+            ready_sent = False
             while self._running:
                 keep_running, published = self._run_poll_iteration()
                 if not keep_running:
                     break
                 ready_sent = self._notify_iteration(published, ready_sent)
                 next_deadline = self._wait_for_next_poll(next_deadline)
+        except BaseException as error:
+            primary = error
+            raise
         finally:
-            self.shutdown()
-        if self._fatal_error is not None:
-            raise self._fatal_error
+            try:
+                self.shutdown()
+            except BaseException as cleanup_error:
+                if primary is None:
+                    raise
+                primary.add_note(f"Shutdown cleanup failed: {cleanup_error}")
 
     def _notify_iteration(self, published: bool, ready_sent: bool) -> bool:
-        if published and not ready_sent:
+        if self._running and published and not ready_sent:
             self._notifier("READY=1")
             ready_sent = True
         if self._running and self._publisher.watchdog_healthy:
@@ -403,7 +379,7 @@ class MonitorDaemon:
             return self._handle_invalid_observation(exc)
         except SafetyPublicationError as exc:
             self._handle_publication_failure(exc)
-            return False, False
+            raise
         except (
             OSError,
             ConnectionError,
@@ -415,6 +391,8 @@ class MonitorDaemon:
         return True, True
 
     def _handle_poll_failure(self, error: BaseException) -> tuple[bool, bool]:
+        self._self_test_dispatch.revoke()
+        self._attribution.discontinuity()
         self._poll_unavailable = True
         self._raw_low_since = None
         self._first_valid_observation_monotonic_ns = None
@@ -429,10 +407,13 @@ class MonitorDaemon:
                 error,
                 now=self._monotonic_clock(),
                 invalidate_reserve=isinstance(error, InvalidObservationBoundary),
+                observation=error.observation
+                if isinstance(error, InvalidObservationBoundary)
+                else None,
             )
         except SafetyPublicationError as publication_error:
             self._handle_publication_failure(publication_error, fail_safe=True)
-            return False, False
+            raise
         return True, False
 
     def _handle_invalid_observation(
@@ -440,7 +421,18 @@ class MonitorDaemon:
         error: InvalidObservationBoundary,
     ) -> tuple[bool, bool]:
         """Run fail-safe freshness handling before retaining a physical outage."""
-        continued, _ = self._handle_poll_failure(error)
+        try:
+            result = self._handle_poll_failure(error)
+        except BaseException as primary:
+            try:
+                self._retain_invalid_observation(error)
+            except BaseException as retention_error:
+                primary.add_note(f"Invalid observation retention failed: {retention_error}")
+            raise
+        self._retain_invalid_observation(error)
+        return result
+
+    def _retain_invalid_observation(self, error: InvalidObservationBoundary) -> None:
         observation = error.observation
         voltage = observation.battery_voltage_v
         load = observation.load_percent
@@ -453,8 +445,10 @@ class MonitorDaemon:
             if load is not None and math.isfinite(load) and 0 <= load <= 100
             else None,
         )
-        self._retain_observation(observation, error.physical_kind, valid=False)
-        return continued, False
+        kind = error.physical_kind
+        if kind == BlackoutKind.BLACKOUT_TEST:
+            kind = BlackoutKind.BLACKOUT_REAL
+        self._retain_observation(observation, kind, valid=False)
 
     def _handle_publication_failure(
         self,
@@ -463,7 +457,6 @@ class MonitorDaemon:
         fail_safe: bool = False,
     ) -> None:
         self._publisher.record_channel_error("poll", error)
-        self._fatal_error = error
         self.request_stop()
         try:
             self._publisher.invalidate_output()
@@ -482,17 +475,17 @@ class MonitorDaemon:
         )
 
     def request_stop(self) -> None:
-        self._running = False
+        with self._self_test_dispatch.lock:
+            self._running = False
+            self._self_test_dispatch.revoke()
 
     def shutdown(self) -> None:
         if self._closed:
             return
         self._closed = True
-        self._running = False
+        self.request_stop()
         shutdown_error = self._shutdown_components()
-        # A fatal safety publication error is the actionable root cause.  Do
-        # not replace it with a best-effort cleanup error from this method.
-        if self._fatal_error is None and shutdown_error is not None:
+        if shutdown_error is not None:
             raise shutdown_error
 
     def _shutdown_components(self) -> BaseException | None:
@@ -627,7 +620,6 @@ def _run_quick_self_test(allowed: Callable[[], bool] = lambda: True) -> None:
                 QUICK_SELF_TEST_COMMAND,
             ],
             capture_output=True,
-            text=True,
             timeout=10,
             check=False,
         )
@@ -641,7 +633,7 @@ def _run_quick_self_test(allowed: Callable[[], bool] = lambda: True) -> None:
 def _read_nut_command_credentials() -> tuple[str, str]:
     try:
         lines = NUT_COMMAND_CONFIG_PATH.read_text(encoding="utf-8").splitlines()
-    except OSError as error:
+    except (OSError, UnicodeError) as error:
         raise RuntimeError("NUT command credentials are unavailable") from error
     for line in lines:
         try:
@@ -650,7 +642,7 @@ def _read_nut_command_credentials() -> tuple[str, str]:
             raise RuntimeError("NUT command configuration is malformed") from error
         if not fields or fields[0] != "MONITOR":
             continue
-        if len(fields) < 5 or not fields[3] or not fields[4]:
+        if len(fields) < 5 or any(not field or "\x00" in field for field in fields[3:5]):
             raise RuntimeError("NUT command credentials are malformed")
         return fields[3], fields[4]
     raise RuntimeError("NUT command credentials are unavailable")

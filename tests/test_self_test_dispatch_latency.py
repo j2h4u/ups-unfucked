@@ -10,7 +10,6 @@ import src.monitor as monitor
 import src.runtime_repository as runtime_repository
 import src.self_test_dispatch as self_test_dispatch
 from src.adapters.telemetry_jsonl import TelemetryJsonlWriter
-from src.domain.values import BlackoutKind
 from src.monitor_config import Config
 from tests.test_runtime_cutover import _daemon, _observation
 
@@ -29,7 +28,8 @@ def test_pending_command_does_not_delay_polls_or_attribute_unconfirmed_cal(
     release = threading.Event()
     finished = threading.Event()
 
-    def command(_allowed) -> None:
+    def command(allowed) -> None:
+        assert allowed()
         entered.set()
         release.wait(2)
         finished.set()
@@ -48,7 +48,7 @@ def test_pending_command_does_not_delay_polls_or_attribute_unconfirmed_cal(
         assert entered.wait(1)
         assert writer.self_test_attempts()
         daemon.poll_once()
-        assert daemon._episode_kind == BlackoutKind.BLACKOUT_REAL
+        assert daemon._attribution.state == "real"
         daemon.shutdown()
         assert not finished.is_set()
     finally:
@@ -58,21 +58,26 @@ def test_pending_command_does_not_delay_polls_or_attribute_unconfirmed_cal(
 
 def test_successful_command_is_attributed_after_result(tmp_path: Path, monkeypatch) -> None:
     finished = threading.Event()
-    monkeypatch.setattr(monitor, "_run_quick_self_test", lambda _allowed: finished.set())
+    monkeypatch.setattr(
+        monitor, "_run_quick_self_test", lambda allowed: allowed() and finished.set()
+    )
     online = _observation("OL", 100.0, monotonic_ns=1_200_000_000_000)
     cal = _observation("CAL", 90.0, monotonic_ns=1_201_000_000_000)
     daemon = _daemon(tmp_path, (online, cal))
+    daemon._self_test_dispatch._monotonic = lambda: 1200.5
     daemon.start()
     daemon._first_valid_observation_monotonic_ns = 0
     try:
         _wait_ready(daemon)
         daemon.poll_once()
         assert finished.wait(1)
-        # The event inside the command precedes the result queue publication.
-        result = daemon._self_test_dispatch._results.get(timeout=1)
-        daemon._self_test_dispatch._results.put(result)
+        # The event inside the command precedes publication of the result.
+        deadline = time.monotonic() + 1
+        while daemon._self_test_dispatch.phase != self_test_dispatch.DispatchPhase.RESULT:
+            assert time.monotonic() < deadline
+            time.sleep(0.001)
         daemon.poll_once()
-        assert daemon._episode_kind == BlackoutKind.BLACKOUT_TEST
+        assert daemon._attribution.state == "test"
     finally:
         daemon.shutdown()
 

@@ -135,12 +135,20 @@ class PublicationFreshnessTracker:
         if not self._has_prior_publication and not has_current_publication:
             if now < self._cold_start_deadline:
                 return self._result(age, last_error or "no_physical_publication")
-            self._state = PublicationFreshnessState.STALE_FAILED
-            return self._result(age, "no_physical_publication_before_cold_start_deadline")
+            return PublicationFreshness(
+                PublicationFreshnessState.STALE_FAILED,
+                age,
+                "no_physical_publication_before_cold_start_deadline",
+                self._fail_safe_active,
+            )
         if age is not None and age < self._current_max_age_s:
             return self._result(age, last_error)
-        self._state = PublicationFreshnessState.STALE_FAILED
-        return self._result(age, last_error or "publication_age_exceeded")
+        return PublicationFreshness(
+            PublicationFreshnessState.STALE_FAILED,
+            age,
+            last_error or "publication_age_exceeded",
+            self._fail_safe_active,
+        )
 
     def _age(self, now: float) -> float | None:
         if self._last_success_monotonic is not None:

@@ -112,9 +112,14 @@ class _Publisher:
         return None
 
     def handle_poll_failure(
-        self, _error: BaseException, *, now: float | None = None, invalidate_reserve: bool = False
+        self,
+        _error: BaseException,
+        *,
+        now: float | None = None,
+        invalidate_reserve: bool = False,
+        observation: PhysicalObservation | None = None,
     ) -> object:
-        del now, invalidate_reserve
+        del now, invalidate_reserve, observation
         return None
 
     @property
@@ -532,6 +537,7 @@ def self_test_daemon(tmp_path):
 
     def make(observations, *, ready=True):
         daemon = _daemon(tmp_path, observations)
+        daemon._self_test_dispatch._monotonic = lambda: 121.5
         daemon.start()
         daemons.append(daemon)
         if ready:
@@ -707,7 +713,7 @@ def test_expired_success_marker_cannot_attribute_following_cal_as_self_test(
     _self_test_poll(daemon)
     _self_test_poll(daemon)
     daemon._collect_self_test_result()
-    daemon._pending_self_test_until = daemon._monotonic_clock() - 1.0
+    daemon._attribution.success(100.0)
     result = _self_test_poll(daemon)
 
     assert result.calculation.event_class == BlackoutKind.BLACKOUT_REAL
@@ -745,7 +751,7 @@ def test_successful_quick_test_attributes_one_mixed_battery_episode(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, self_test_daemon
 ) -> None:
     command = Mock()
-    monkeypatch.setattr(monitor, "_run_quick_self_test", command)
+    monkeypatch.setattr(monitor, "_run_quick_self_test", lambda allowed: allowed() and command())
     observations = (
         _observation("OL", 100.0, monotonic_ns=1_000_000_000),
         _observation("OL", 100.0, monotonic_ns=121_000_000_000),
@@ -783,7 +789,7 @@ def test_success_marker_is_one_shot_for_the_next_natural_blackout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, self_test_daemon
 ) -> None:
     command = Mock()
-    monkeypatch.setattr(monitor, "_run_quick_self_test", command)
+    monkeypatch.setattr(monitor, "_run_quick_self_test", lambda allowed: allowed() and command())
     observations = (
         _observation("OL", 100.0, monotonic_ns=1_000_000_000, wall_offset_sec=0),
         _observation("OL", 100.0, monotonic_ns=121_000_000_000, wall_offset_sec=1),

@@ -18,6 +18,11 @@ class BlackoutKind(StrEnum):
     UNKNOWN = "unknown"
 
 
+def confirmed_outage(status: object, input_v: object) -> bool:
+    """Only hard on-battery evidence establishes an outage in recovered raw data."""
+    return "OB" in str(status).split() and input_v == 0
+
+
 @dataclass(frozen=True, slots=True)
 class PhysicalObservation:
     monotonic_ns: int
@@ -29,6 +34,7 @@ class PhysicalObservation:
     battery_pct: float | None = None
     runtime_s: float | None = None
     output_v: float | None = None
+    acquisition_start_ns: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

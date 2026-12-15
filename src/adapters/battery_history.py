@@ -271,8 +271,11 @@ class BatteryHistory:
             except OSError:
                 self._kind_index = None
                 self._episodes = None
-                os.ftruncate(fd, start)
-                os.fsync(fd)
+                try:
+                    os.ftruncate(fd, start)
+                    os.fsync(fd)
+                except OSError as rollback_error:
+                    raise OSError("history append rollback is uncertain") from rollback_error
                 raise
         finally:
             os.close(fd)
@@ -285,10 +288,20 @@ def summarize_episode(
 ) -> EpisodeHistoryRecord | None:
     """Summarize one closed episode using explicit daemon provenance.
 
-    Raw ``CAL`` is deliberately ignored for classification.  Missing or
-    unknown provenance is a real blackout, including episodes recovered after
-    a daemon restart.
+    Raw ``CAL`` is deliberately ignored for classification. Missing or unknown
+    provenance cannot establish a blackout or a self-test.
     """
+    if physical_kind not in {
+        BlackoutKind.BLACKOUT_REAL,
+        BlackoutKind.BLACKOUT_TEST,
+    }:
+        return None
+    return _summarize_known_episode(records, physical_kind)
+
+
+def _summarize_known_episode(
+    records: list[dict[str, Any]], physical_kind: BlackoutKind | str | None
+) -> EpisodeHistoryRecord | None:
     bounds = _discharge_bounds(records)
     if bounds is None:
         return None

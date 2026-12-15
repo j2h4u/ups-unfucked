@@ -59,6 +59,46 @@ def _daemon_with_repository(tmp_path, observations, publisher, clocks):
     return daemon
 
 
+def test_startup_failure_cleans_up_without_ready_and_preserves_primary_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    notifications: list[str] = []
+    daemon = _daemon_with_repository(
+        tmp_path, (), _Publisher(), RuntimeClocks(notify=notifications.append)
+    )
+    stopped: list[bool] = []
+
+    def fail_start() -> None:
+        raise RuntimeError("startup failed")
+
+    def fail_stop() -> None:
+        stopped.append(True)
+        raise RuntimeError("cleanup failed")
+
+    monkeypatch.setattr(daemon._repository, "start", fail_start)
+    monkeypatch.setattr(daemon._repository, "stop", fail_stop)
+    with pytest.raises(RuntimeError, match="startup failed") as caught:
+        daemon.run()
+    assert stopped == [True]
+    assert notifications == ["STOPPING=1"]
+    assert any("cleanup failed" in note for note in caught.value.__notes__)
+
+
+def test_cleanup_failure_surfaces_even_inside_unrelated_exception_handler(tmp_path: Path) -> None:
+    daemon = _daemon_with_repository(tmp_path, (), _Publisher(), RuntimeClocks())
+    daemon.request_stop()
+
+    def fail_stop() -> None:
+        raise RuntimeError("cleanup failed")
+
+    daemon._repository.stop = fail_stop
+    try:
+        raise ValueError("unrelated")
+    except ValueError:
+        with pytest.raises(RuntimeError, match="cleanup failed"):
+            daemon.run()
+
+
 @pytest.mark.parametrize("blocked_method", ["persist_rows", "__init__"])
 def test_run_keeps_safety_and_watchdog_live_during_long_storage_stall(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocked_method: str

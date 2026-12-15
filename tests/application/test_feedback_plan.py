@@ -51,6 +51,9 @@ def test_replay_and_self_test_attribution() -> None:
     assert _plan(episode, kinds={event: "self_test"}) is None
     assert _plan(episode, kinds={event: "model_update"}) is None
     previous = datetime.fromisoformat(event.replace("Z", "+00:00")) - timedelta(seconds=5)
-    assert _plan(episode, attempts=(previous.isoformat().replace("+00:00", "Z"),)) is None
+    assert (
+        _plan(episode, attempts=(previous.isoformat().replace("+00:00", "Z"),))
+        == "ambiguous_attempt"
+    )
     plan = _plan(episode, kinds={event: "ir_observation"})
     assert plan is not None and plan.observation is None and plan.proposal is None

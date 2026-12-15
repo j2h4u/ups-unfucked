@@ -22,15 +22,26 @@ def read_latch(path: Path | None) -> SafetyLatch:
     return SafetyLatch(True, source)
 
 
-def save_latch(path: Path | None, latch: SafetyLatch, saved: SafetyLatch) -> SafetyLatch:
-    if path is None or latch == saved:
-        return saved
-    try:
-        if latch.source is None:
-            path.unlink(missing_ok=True)
-        else:
-            _atomic_write_text(path, latch.source.value, mode=0o600, byte_limit=64)
-    except OSError as error:
-        logger.error("Cannot persist safety latch: %s", error)
-        return saved
-    return latch
+class LatchCheckpoint:
+    def __init__(self, path: Path | None) -> None:
+        self.path = path
+        self.saved: SafetyLatch | None = read_latch(path)
+
+    @property
+    def initial(self) -> SafetyLatch:
+        assert self.saved is not None
+        return self.saved
+
+    def save_if_changed(self, latch: SafetyLatch) -> None:
+        if self.path is None or latch == self.saved:
+            return
+        try:
+            if latch.source is None:
+                self.path.unlink(missing_ok=True)
+            else:
+                _atomic_write_text(self.path, latch.source.value, mode=0o600, byte_limit=64)
+        except OSError as error:
+            logger.error("Cannot persist safety latch: %s", error)
+            self.saved = None
+            return
+        self.saved = latch

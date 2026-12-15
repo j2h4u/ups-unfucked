@@ -1,6 +1,7 @@
 """Runtime owner for one validated model and its immutable published snapshot."""
 
 import copy
+import os
 import threading
 from collections.abc import Mapping
 from pathlib import Path
@@ -51,6 +52,7 @@ class ModelOwner:
         self._writer_lock_fd: int | None = None
         self._lock = threading.RLock()
         self._snapshot_lock = threading.Lock()
+        self._reconcile_pending = False
         if self.model_path.is_symlink():
             raise schema.TargetModelStateError(f"target model path is a symlink: {self.model_path}")
         if self.model_path.exists():
@@ -62,6 +64,7 @@ class ModelOwner:
             raise schema.TargetModelStateError(f"target model does not exist: {self.model_path}")
         self._state = copy.deepcopy(state)
         self._snapshot = self._snapshot_from_state(state)
+        self._reconcile_pending = schema.FEEDBACK_STATE_KEY in state
 
     def adopt_writer_lock(self, writer_lock_fd: int) -> None:
         if self._writer_lock_fd is not None:
@@ -93,6 +96,7 @@ class ModelOwner:
         """
         with self._lock:
             self._require_writer_lock()
+            self._reconcile()
             receipt_data = _receipt_data(event_receipt)
             event_at = receipt_data.get("event_at") if receipt_data is not None else None
             if event_at is not None and _same_event(self._state, event_at):
@@ -121,17 +125,36 @@ class ModelOwner:
                     changes=changes,
                     receipt_data=receipt_data,
                 )
+            self._reconcile_pending = True
             files.atomic_write_model(self.model_path, schema.canonical_json(candidate))
             persisted, _ = schema.load_target_state(self.model_path)
-            self._state = copy.deepcopy(persisted)
-            snapshot = self._snapshot_from_state(persisted)
-            with self._snapshot_lock:
-                self._snapshot = snapshot
+            self._publish(persisted)
+            self._reconcile_pending = False
             return changes
+
+    def _publish(self, persisted: schema.TargetModelState) -> None:
+        self._state = copy.deepcopy(persisted)
+        snapshot = self._snapshot_from_state(persisted)
+        with self._snapshot_lock:
+            self._snapshot = snapshot
+
+    def _reconcile(self) -> None:
+        if not self._reconcile_pending:
+            return
+        persisted, _ = schema.load_target_state(self.model_path)
+        fd = os.open(self.model_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        files.sync_directory(self.model_path.parent)
+        self._publish(persisted)
+        self._reconcile_pending = False
 
     def last_feedback(self) -> dict[str, Any] | None:
         """Return the durable receipt needed to recover a missing history row."""
         with self._lock:
+            self._reconcile()
             receipt = self._state.get(schema.FEEDBACK_STATE_KEY)
             return dict(copy.deepcopy(receipt)) if isinstance(receipt, dict) else None
 

@@ -91,3 +91,101 @@ def test_telemetry_loss_requires_current_exact_status(tmp_path):
     assert not rtc.telemetry_loss(virtual, now + 21)
     os.unlink(virtual)
     assert not rtc.telemetry_loss(virtual, now)
+
+
+def test_invalid_marker_fails_closed_and_is_visible(tmp_path, capsys):
+    marker = tmp_path / "rtc-attempted"
+    marker.write_text("invalid")
+    rtc.recover(tmp_path, tmp_path / "virtual", 0, "00000000-0000-0000-0000-000000000002")
+    assert marker.exists()
+    assert "invalid attempt marker" in capsys.readouterr().out
+
+
+def test_recovery_deadline_runs_under_continuous_journal_traffic(tmp_path, monkeypatch):
+    boot = tmp_path / "boot"
+    boot.write_text("00000000-0000-0000-0000-000000000002")
+    wake = tmp_path / "wake"
+    wake.write_text("")
+    virtual = tmp_path / "virtual"
+    virtual.write_text("ups.raw.status: OL\nups.safety.freshness: fresh\n")
+    first_boot = "00000000-0000-0000-0000-000000000001"
+    assert rtc.attempt(tmp_path, wake, first_boot, 1000)["result"] == "armed"
+    assert rtc.attempt(tmp_path, wake, first_boot, 1001) is None
+    wake.write_text("")
+    monkeypatch.setattr(rtc, "BOOT", boot)
+    monkeypatch.setattr(rtc, "STATE", tmp_path)
+    monkeypatch.setattr(rtc, "VIRTUAL", virtual)
+    monkeypatch.setattr(rtc, "report_boot", lambda *_: None)
+    monkeypatch.setattr(rtc.subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout="OL"))
+    ticks = iter(range(100))
+    monkeypatch.setattr(rtc.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(rtc.select, "select", lambda *_: ([1], [], []))
+    read = rtc.os.read
+    monkeypatch.setattr(rtc.os, "read", lambda fd, size: b"{}\n" if fd == 1 else read(fd, size))
+
+    class Process:
+        stdout = SimpleNamespace(fileno=lambda: 1)
+        returncode = 0
+        count = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+        def poll(self):
+            self.count += 1
+            return None if self.count <= 12 else 0
+
+    monkeypatch.setattr(rtc.subprocess, "Popen", lambda *_args, **_kwargs: Process())
+    rtc.main()
+    assert not (tmp_path / "rtc-attempted").exists()
+    assert rtc.attempt(tmp_path, wake, boot.read_text(), 1002)["result"] == "armed"
+    assert rtc.attempt(tmp_path, wake, boot.read_text(), 1003) is None
+
+
+def test_bad_journal_records_do_not_block_following_shutdown(tmp_path, monkeypatch):
+    boot = "00000000-0000-0000-0000-000000000001"
+    boot_file = tmp_path / "boot"
+    boot_file.write_text(boot)
+    virtual = tmp_path / "virtual"
+    virtual.write_text("ups.safety.lb_source: telemetry_loss\nups.status: OB DISCHRG LB\n")
+    wake = tmp_path / "wake"
+    wake.write_text("")
+    shutdown = {
+        "_SYSTEMD_UNIT": "nut-monitor.service",
+        "_COMM": "upsmon",
+        "_EXE": "/usr/lib/nut/upsmon",
+        "MESSAGE": rtc.MESSAGE,
+        "_BOOT_ID": boot.replace("-", ""),
+        "__MONOTONIC_TIMESTAMP": "1000000",
+    }
+    monkeypatch.setattr(rtc, "BOOT", boot_file)
+    monkeypatch.setattr(rtc, "STATE", tmp_path)
+    monkeypatch.setattr(rtc, "VIRTUAL", virtual)
+    monkeypatch.setattr(rtc, "WAKE", wake)
+    monkeypatch.setattr(rtc.time, "monotonic", lambda: 1)
+    monkeypatch.setattr(rtc.select, "select", lambda *_: ([1], [], []))
+    read = rtc.os.read
+    data = b"null\n" + json.dumps({**shutdown, "__MONOTONIC_TIMESTAMP": None}).encode()
+    data += b"\n" + json.dumps(shutdown).encode() + b"\n"
+    monkeypatch.setattr(rtc.os, "read", lambda fd, size: data if fd == 1 else read(fd, size))
+
+    class Process:
+        stdout = SimpleNamespace(fileno=lambda: 1)
+        returncode = 0
+        cycles = iter([None, 0])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+        def poll(self):
+            return next(self.cycles)
+
+    monkeypatch.setattr(rtc.subprocess, "Popen", lambda *_args, **_kwargs: Process())
+    rtc.main()
+    assert json.loads((tmp_path / "rtc-result.json").read_text())["result"] == "armed"

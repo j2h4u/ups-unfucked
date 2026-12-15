@@ -3,7 +3,10 @@
 
 import argparse
 import json
+import os
+import select
 import subprocess
+import time
 from datetime import UTC, datetime
 from typing import Iterable
 
@@ -25,18 +28,65 @@ def emit(event: str, *, include_snapshot: bool = False) -> None:
     print(json.dumps(record), flush=True)
 
 
-def watch(lines: Iterable[str]) -> None:
+def edge(line: str | None) -> str | None:
+    if line is None:
+        return None
+    loss = "Safety poll unavailable:" in line
+    recovery = "Safety poll recovered" in line or "Safety poll ready" in line
+    if loss == recovery:
+        return None
+    return "loss" if loss else "recovery"
+
+
+def watch(lines: Iterable[str | None]) -> None:
     unavailable = False
+    release_pending = False
+    loss_pending = False
     for line in lines:
-        if "Safety poll recovered" in line or "Safety poll ready" in line:
-            observe("recovery")
-        if "Safety poll unavailable:" in line and not unavailable:
+        event = edge(line)
+        if event == "recovery":
+            loss_pending = False
+        if (
+            release_pending
+            and (line is None or event == "loss")
+            and observe("recovery") is not False
+        ):
+            release_pending = False
+            if loss_pending:
+                observe("loss")
+                loss_pending = False
+        if event == "loss" and not unavailable:
             unavailable = True
-            observe("loss")
+            if release_pending:
+                loss_pending = True
+            else:
+                observe("loss")
             emit("loss", include_snapshot=True)
-        elif unavailable and ("Safety poll recovered" in line or "Safety poll ready" in line):
-            unavailable = False
-            emit("recovery")
+        elif event == "recovery":
+            loss_pending = False
+            release_pending = observe("recovery") is False
+            if unavailable:
+                unavailable = False
+                emit("recovery")
+
+
+def journal_lines(stream):
+    pending = b""
+    deadline = time.monotonic() + 10
+    while True:
+        ready, _, _ = select.select([stream], [], [], max(0, deadline - time.monotonic()))
+        if time.monotonic() >= deadline:
+            deadline = time.monotonic() + 10
+            yield None
+        if not ready:
+            continue
+        chunk = os.read(stream.fileno(), 65536)
+        if not chunk:
+            return
+        pending += chunk
+        while b"\n" in pending:
+            line, pending = pending.split(b"\n", 1)
+            yield line.decode("utf-8", errors="replace")
 
 
 def main() -> int:
@@ -52,7 +102,7 @@ def main() -> int:
         text=True,
     ) as process:
         assert process.stdout is not None
-        watch(process.stdout)
+        watch(journal_lines(process.stdout))
     return process.returncode or 0
 
 

@@ -10,15 +10,24 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from enum import Enum, auto
 
 from src.adapters.telemetry_jsonl import TelemetryJsonlWriter
 from src.application.episode_tracker import EpisodeTracker, EpisodeUpdate
+from src.application.errors import UncertainAppendError
 from src.domain.values import BlackoutKind, PhysicalObservation
 from src.runtime_feedback import RuntimeFeedback
 
 logger = logging.getLogger("ups-battery-monitor")
 _RETRY_SECONDS = 30.0
 _DRAIN_SECONDS = 5.0
+
+
+class _Phase(Enum):
+    RESTORING = auto()
+    REPLAYING = auto()
+    STEADY = auto()
+    STOPPED = auto()
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +53,8 @@ class RuntimeRepository:
         self._lock = threading.Lock()
         self._queue: queue.Queue[_Sample] = queue.Queue(maxsize=3600)
         self._stop = threading.Event()
+        self._deadline: float | None = None
+        self._phase = _Phase.RESTORING
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._started = False
         self._ready = False
@@ -60,7 +71,10 @@ class RuntimeRepository:
     @property
     def learning_allowed(self) -> bool:
         with self._lock:
-            return self._ready and not self._gap
+            return self._ready and self._learning_eligible()
+
+    def _learning_eligible(self) -> bool:
+        return self._phase is _Phase.STEADY and self._history_ready and not self._gap
 
     def start(self) -> None:
         try:
@@ -78,7 +92,7 @@ class RuntimeRepository:
             if {"OB", "CAL"} & set(observation.raw_status.split()):
                 self._remember_activity(observation.wall_time_utc)
             try:
-                if not self._started:
+                if not self._started or self._phase is _Phase.STOPPED:
                     raise queue.Full
                 self._queue.put_nowait(_Sample(observation, kind, generation, valid, update))
             except queue.Full:
@@ -88,9 +102,13 @@ class RuntimeRepository:
             else:
                 first_skip = False
         if first_skip:
-            self._on_error("storage queue full; samples skipped; learning disabled")
+            reason = (
+                "storage worker stopped" if self._phase is _Phase.STOPPED else "storage queue full"
+            )
+            self._on_error(f"{reason}; samples skipped; learning disabled")
 
     def stop(self) -> None:
+        self._deadline = time.monotonic() + _DRAIN_SECONDS
         self._stop.set()
         if not self._started:
             self._model.close()
@@ -117,6 +135,8 @@ class RuntimeRepository:
         try:
             self._run_storage()
         finally:
+            with self._lock:
+                self._phase = _Phase.STOPPED
             self._model.close()
 
     def _run_storage(self) -> None:
@@ -124,10 +144,10 @@ class RuntimeRepository:
         if restored is None:
             return
         writer, records, tracker = restored
+        self._phase = _Phase.REPLAYING
         feedback = None
         retry_after = 0.0
-        replaying = True
-        while not self._stop.is_set() or not self._queue.empty():
+        while True:
             self._recover_history(writer)
             if self._should_initialize(feedback, retry_after):
                 try:
@@ -137,30 +157,55 @@ class RuntimeRepository:
                     records = None
                     retry_after = time.monotonic() + _RETRY_SECONDS
                     self._fail(f"model feedback unavailable: {error}")
-            replaying = self._update_ready(tracker, replaying, feedback)
+            self._update_ready(tracker, feedback)
+            if self._stop.is_set() and self._queue.empty():
+                if self._stop_caught_up(feedback):
+                    break
+                self._history_retry = 0.0
+                retry_after = 0.0
+                continue
             try:
                 item = self._queue.get(timeout=0.1)
             except queue.Empty:
                 continue
-            update = tracker.observe(item.observation, item.kind) if replaying else item.update
+            update = (
+                tracker.observe(item.observation, item.kind)
+                if self._phase is _Phase.REPLAYING
+                else item.update
+            )
             try:
                 if not self._persist(writer, update):
                     break
-                feedback = self._finish_summary(writer, feedback, update)
-                records = records if feedback is not None else None
-                if feedback is not None:
-                    try:
-                        self._process_feedback(feedback, item, update)
-                    except Exception as error:
-                        feedback = None
-                        records = None
-                        retry_after = time.monotonic() + _RETRY_SECONDS
-                        self._fail(f"model feedback unavailable: {error}")
-                if feedback is not None and not self._gap:
-                    self._clear_error()
+                feedback, failed = self._after_persist(writer, feedback, item, update)
+                records, retry_after = self._next_retry(feedback, records, retry_after, failed)
             finally:
                 self._queue.task_done()
         self._flush_summaries(writer)
+        if feedback is None or self._gap:
+            self._on_error("shutdown left feedback assessment incomplete or ambiguous")
+
+    def _stop_caught_up(self, feedback) -> bool:
+        return (
+            self._history_ready and (feedback is not None or self._gap)
+        ) or not self._wait_retry()
+
+    def _next_retry(self, feedback, records, retry_after, failed):
+        if failed:
+            retry_after = time.monotonic() + _RETRY_SECONDS
+        return (records if feedback is not None else None), retry_after
+
+    def _after_persist(self, writer, feedback, item, update):
+        feedback = self._finish_summary(writer, feedback, update)
+        if feedback is None:
+            return None, False
+        try:
+            self._process_feedback(feedback, item, update)
+        except Exception as error:
+            self._fail(f"model feedback unavailable: {error}")
+            return None, True
+        if not self._gap:
+            self._clear_error()
+        return feedback, False
 
     def _flush_summaries(self, writer) -> None:
         if not self._summaries:
@@ -173,7 +218,7 @@ class RuntimeRepository:
     def _initialize_feedback(self, writer, records):
         if records is None:
             records = writer.read_feedback_records()
-        feedback = RuntimeFeedback(writer, self._model, records, allowed=lambda: not self._gap)
+        feedback = RuntimeFeedback(writer, self._model, records, allowed=self._learning_eligible)
         feedback.replay()
         activity = feedback.latest_activity()
         if activity is not None:
@@ -182,26 +227,18 @@ class RuntimeRepository:
         return feedback
 
     def _should_initialize(self, feedback, retry_after: float) -> bool:
-        return (
-            feedback is None
-            and self._history_ready
-            and not self._gap
-            and time.monotonic() >= retry_after
-        )
+        return feedback is None and self._learning_eligible() and time.monotonic() >= retry_after
 
-    def _update_ready(self, tracker, replaying: bool, feedback) -> bool:
+    def _update_ready(self, tracker, feedback) -> None:
         with self._lock:
-            if replaying and self._queue.empty():
+            if self._phase is _Phase.REPLAYING and self._queue.empty():
                 self._tracker = tracker
-                replaying = False
-            self._ready = (
-                not replaying and feedback is not None and self._history_ready and not self._gap
-            )
-        return replaying
+                self._phase = _Phase.STEADY
+            self._ready = feedback is not None and self._learning_eligible()
 
     def _process_feedback(self, feedback, item: _Sample, update: EpisodeUpdate) -> None:
         feedback.remember_rows(update.rows)
-        if update.completed is not None and not self._gap:
+        if update.completed is not None and self._learning_eligible():
             feedback.completed(update.completed, update.kind)
         self._run_callback(feedback, item)
 
@@ -213,7 +250,7 @@ class RuntimeRepository:
         return feedback if self._history_ready else None
 
     def _restore(self):
-        while not self._stop.is_set() or not self._queue.empty():
+        while True:
             try:
                 writer = TelemetryJsonlWriter(self._config.model_dir)
                 records = writer.restore_records()
@@ -227,19 +264,39 @@ class RuntimeRepository:
                 return writer, records, tracker
             except Exception as error:
                 self._fail(f"cannot restore storage: {error}")
-                if self._stop.wait(_RETRY_SECONDS):
+                if not self._wait_retry():
+                    self._on_error(
+                        f"shutdown left storage restore incomplete; {self._queue.qsize()} samples pending"
+                    )
                     return None
-        return None
 
     def _persist(self, writer, update: EpisodeUpdate) -> bool:
         while True:
             try:
                 writer.persist_rows(update)
                 return True
+            except UncertainAppendError as error:
+                self._fail(
+                    f"raw append outcome uncertain; assessment incomplete: {error}", permanent=True
+                )
+                return False
             except Exception as error:
                 self._fail(f"storage worker failed: {error}")
-                if self._stop.wait(_RETRY_SECONDS):
+                if not self._wait_retry():
+                    self._on_error(
+                        f"shutdown left raw sample unpersisted; {self._queue.qsize()} more pending"
+                    )
                     return False
+
+    def _wait_retry(self) -> bool:
+        if not self._stop.is_set():
+            if not self._stop.wait(_RETRY_SECONDS):
+                return True
+        remaining = (self._deadline or 0.0) - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(_RETRY_SECONDS, remaining, 0.1))
+        return time.monotonic() < (self._deadline or 0.0)
 
     def _queue_summary(self, update: EpisodeUpdate) -> None:
         if len(self._summaries) == 3600:
@@ -263,7 +320,7 @@ class RuntimeRepository:
             self._history_ready = True
 
     def _run_callback(self, feedback, item: _Sample) -> None:
-        if self.learning_allowed and self._callback is not None:
+        if not self._stop.is_set() and self.learning_allowed and self._callback is not None:
             with self._lock:
                 activity = self._latest_activity
             self._callback(

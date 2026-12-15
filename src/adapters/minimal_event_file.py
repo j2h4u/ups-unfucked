@@ -9,6 +9,7 @@ the application adapter from the status/time sequence.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import tempfile
 from collections.abc import Iterable, Mapping
@@ -17,9 +18,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TypedDict
 
-from src.adapters.jsonl_errors import EventCorruptionError, EventPathError, EventValidationError
+from src.adapters.jsonl_errors import (
+    EventCorruptionError,
+    EventPathError,
+    EventValidationError,
+    UncertainTelemetryAppend,
+)
 
 TELEMETRY_FILENAME = "telemetry.jsonl"
+logger = logging.getLogger(__name__)
 SAMPLE_FIELDS = frozenset(
     {"at", "battery_v", "battery_pct", "runtime_s", "load_pct", "input_v", "output_v", "status"}
 )
@@ -119,10 +126,19 @@ def append_many(path: Path, records: Iterable[Mapping[str, Any]]) -> None:
             _write_all(fd, data)
             os.fsync(fd)
         except OSError:
-            os.ftruncate(fd, start)
+            try:
+                os.ftruncate(fd, start)
+                os.fsync(fd)
+            except OSError as error:
+                raise UncertainTelemetryAppend(
+                    f"telemetry append rollback uncertain: {error}"
+                ) from error
             raise
     finally:
-        os.close(fd)
+        try:
+            os.close(fd)
+        except OSError as error:
+            raise UncertainTelemetryAppend(f"telemetry close outcome uncertain: {error}") from error
 
 
 def read(path: Path) -> MinimalEvent:
@@ -170,7 +186,7 @@ def recover_tail(path: Path) -> None:
             raise EventValidationError("telemetry record is not an object")
         _validate_sample(value)
     except (UnicodeDecodeError, json.JSONDecodeError, EventValidationError):
-        fd, _ = tempfile.mkstemp(prefix="telemetry-torn-", suffix=".bin", dir=path.parent)
+        fd, quarantine = tempfile.mkstemp(prefix="telemetry-torn-", suffix=".bin", dir=path.parent)
         try:
             _write_all(fd, tail)
             os.fsync(fd)
@@ -185,6 +201,7 @@ def recover_tail(path: Path) -> None:
             stream.truncate(start)
             stream.flush()
             os.fsync(stream.fileno())
+        logger.warning("Incomplete telemetry assessment: invalid tail preserved at %s", quarantine)
     else:
         with path.open("ab") as stream:
             stream.write(b"\n")

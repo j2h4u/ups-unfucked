@@ -5,9 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import os
-import signal
 import stat
-import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -23,6 +21,7 @@ from src.application.publication_freshness import (
     PublicationFreshnessTracker,
 )
 from src.application.safety import SafetyCalculation, SafetyPublication
+from src.domain.recharge import recharge_eligible
 from src.domain.safety_policy import SAFETY_LB_FLOOR_MINUTES, validate_shutdown_threshold_minutes
 from src.domain.values import (
     BlackoutKind,
@@ -30,6 +29,8 @@ from src.domain.values import (
     PhysicalObservation,
 )
 from src.virtual_ups_exporter.atomic_publication_cleanup import cleanup_atomic_publication
+from src.virtual_ups_exporter.deadline import SafetyPublicationError
+from src.virtual_ups_exporter.deadline import run_with_deadline as _run_with_deadline
 
 MAX_VIRTUAL_UPS_BYTES = 16 * 1024
 MAX_NUT_VALUE_TEXT = 512
@@ -45,10 +46,6 @@ PUBLICATION_DEADLINE_SEC = 10.0
 # halves the quantization error before presenting a necessarily approximate ETA.
 RECHARGE_ETA_MIN_GAIN_PERCENT = 2.0
 logger = logging.getLogger(__name__)
-
-
-class SafetyPublicationError(RuntimeError):
-    """The complete virtual safety state could not be published atomically."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,17 +121,11 @@ class RechargeEtaEstimator:
     _started_percent: float | None = None
 
     def estimate_seconds(self, observation: PhysicalObservation) -> int | None:
-        raw_status = set(observation.raw_status.split())
         percent = observation.battery_pct
-        if (
-            "OL" not in raw_status
-            or "CHRG" not in raw_status
-            or raw_status.intersection({"OB", "CAL"})
-            or percent is None
-            or percent >= 100.0
-        ):
+        if not recharge_eligible(observation):
             self.reset()
             return None
+        assert percent is not None
         if self._started_at is None or self._started_percent is None:
             self._start(observation.wall_time_utc, percent)
             return None
@@ -157,6 +148,22 @@ class RechargeEtaEstimator:
     def reset(self) -> None:
         self._started_at = None
         self._started_percent = None
+
+
+@dataclass(frozen=True, slots=True)
+class _WaitingForLive:
+    archive: tuple[PhysicalObservation, PhysicalObservation] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _WaitingForArchive:
+    first: PhysicalObservation
+    last: PhysicalObservation
+
+
+@dataclass(frozen=True, slots=True)
+class _Settled:
+    pass
 
 
 class VirtualUpsExporter:
@@ -190,32 +197,32 @@ class VirtualUpsExporter:
             initial_file_age_s=_existing_file_age_s(self.virtual_ups_path),
             max_age_s=self._max_publication_age_s,
         )
+        if recharge_start is not None and not recharge_eligible(recharge_start):
+            recharge_start = None
         self._recharge_eta = RechargeEtaEstimator(
             recharge_start.wall_time_utc if recharge_start is not None else None,
             recharge_start.battery_pct if recharge_start is not None else None,
         )
-        self._first_recharge_observation: PhysicalObservation | None = None
-        self._recharge_restore_allowed = True
-        self._pending_recharge_restore: tuple[PhysicalObservation, PhysicalObservation] | None = (
-            None
-        )
+        self._recharge_join: _WaitingForLive | _WaitingForArchive | _Settled = _WaitingForLive()
 
     def restore_recharge_start(self, start: PhysicalObservation, last: PhysicalObservation) -> None:
         """Restore an archived charge only if it joins the current charge."""
         with self._lock:
-            if self._recharge_restore_allowed:
-                self._pending_recharge_restore = (start, last)
-                self._restore_recharge_if_contiguous()
+            state = self._recharge_join
+            if isinstance(state, _WaitingForLive):
+                self._recharge_join = _WaitingForLive((start, last))
+            elif isinstance(state, _WaitingForArchive):
+                self._restore_recharge_if_contiguous(state.first, start, last)
 
-    def _restore_recharge_if_contiguous(self) -> None:
-        first = self._first_recharge_observation
-        if first is None or self._pending_recharge_restore is None:
+    def _restore_recharge_if_contiguous(
+        self, first: PhysicalObservation, start: PhysicalObservation, last: PhysicalObservation
+    ) -> None:
+        self._recharge_join = _Settled()
+        if not all(recharge_eligible(item) for item in (first, start, last)):
             return
-        start, last = self._pending_recharge_restore
-        self._pending_recharge_restore = None
-        self._recharge_restore_allowed = False
-        if first.battery_pct is None or last.battery_pct is None or start.battery_pct is None:
-            return
+        assert first.battery_pct is not None
+        assert last.battery_pct is not None
+        assert start.battery_pct is not None
         if (
             (first.wall_time_utc.replace(microsecond=0) - last.wall_time_utc).total_seconds() == 1
             and first.battery_pct >= last.battery_pct
@@ -224,25 +231,26 @@ class VirtualUpsExporter:
             self._recharge_eta = RechargeEtaEstimator(start.wall_time_utc, start.battery_pct)
 
     def _observe_recharge_for_restore(self, observation: PhysicalObservation) -> None:
-        if not self._recharge_restore_allowed:
+        state = self._recharge_join
+        if isinstance(state, _Settled):
             return
-        status = set(observation.raw_status.split())
         pct = observation.battery_pct
-        first = self._first_recharge_observation
-        if (
-            not {"OL", "CHRG"} <= status
-            or status.intersection({"OB", "CAL"})
-            or pct is None
-            or pct >= 100.0
-        ):
-            self._recharge_restore_allowed = False
-        elif first is not None and first.battery_pct is not None and pct < first.battery_pct:
-            self._recharge_restore_allowed = False
-        elif first is None:
-            self._first_recharge_observation = observation
-        if not self._recharge_restore_allowed:
-            self._pending_recharge_restore = None
-        self._restore_recharge_if_contiguous()
+        if not recharge_eligible(observation):
+            self._recharge_join = _Settled()
+        elif isinstance(state, _WaitingForArchive):
+            assert pct is not None and state.first.battery_pct is not None
+            elapsed = (
+                observation.wall_time_utc.replace(microsecond=0)
+                - state.last.wall_time_utc.replace(microsecond=0)
+            ).total_seconds()
+            if elapsed != 1 or pct < state.first.battery_pct:
+                self._recharge_join = _Settled()
+            else:
+                self._recharge_join = _WaitingForArchive(state.first, observation)
+        elif state.archive is None:
+            self._recharge_join = _WaitingForArchive(observation, observation)
+        else:
+            self._restore_recharge_if_contiguous(observation, *state.archive)
 
     def stage(self, context: PollPublicationContext) -> None:
         """Freeze the physical/model context consumed by the next publication."""
@@ -297,11 +305,15 @@ class VirtualUpsExporter:
         *,
         now: float | None = None,
         invalidate_reserve: bool = False,
+        observation: PhysicalObservation | None = None,
     ) -> PublicationFreshness:
         """Apply grace then publish explicit low-battery fail-safe output."""
         with self._lock:
-            self._recharge_restore_allowed = False
-            self._pending_recharge_restore = None
+            self._recharge_join = _Settled()
+            if observation is not None and {"OB", "CAL"}.intersection(
+                observation.raw_status.split()
+            ):
+                self._recharge_eta.reset()
             self._poll_error = _bounded_error(error)
             self._refresh_error_locked()
             if invalidate_reserve:
@@ -641,81 +653,6 @@ def _write_with_deadline(
         deadline_s=deadline_s,
         operation_name="publication write",
     )
-
-
-def _run_with_deadline(
-    operation: Callable[[], None],
-    *,
-    deadline_s: float,
-    operation_name: str,
-) -> None:
-    """Run one main-thread filesystem operation under a finite alarm boundary."""
-    if threading.current_thread() is not threading.main_thread():
-        raise SafetyPublicationError("bounded safety publication requires the process main thread")
-
-    previous_handler = signal.getsignal(signal.SIGALRM)
-    previous_timer: tuple[float, float] | None = None
-    previous_timer_started_at: float | None = None
-    handler_installed = False
-    operation_completed = False
-    restore_timer: tuple[float, float] | None = None
-    deliver_expired_one_shot = False
-
-    def timeout_handler(_signum: int, _frame: object) -> None:
-        if operation_completed:
-            return
-        raise TimeoutError(f"{operation_name} exceeded {deadline_s:.3f}s deadline")
-
-    try:
-        signal.signal(signal.SIGALRM, timeout_handler)
-        handler_installed = True
-        previous_timer = signal.setitimer(signal.ITIMER_REAL, deadline_s)
-        previous_timer_started_at = time.monotonic()
-        operation()
-        operation_completed = True
-    finally:
-        try:
-            if previous_timer is not None and previous_timer_started_at is not None:
-                elapsed_s = max(0.0, time.monotonic() - previous_timer_started_at)
-                remaining_s, interval_s, expired_one_shot = _adjust_previous_timer(
-                    previous_timer,
-                    elapsed_s,
-                )
-                signal.setitimer(signal.ITIMER_REAL, 0.0)
-                if expired_one_shot:
-                    deliver_expired_one_shot = operation_completed
-                elif remaining_s > 0.0:
-                    restore_timer = (remaining_s, interval_s)
-        finally:
-            if handler_installed:
-                signal.signal(signal.SIGALRM, previous_handler)
-        if restore_timer is not None:
-            signal.setitimer(signal.ITIMER_REAL, *restore_timer)
-        if deliver_expired_one_shot:
-            os.kill(os.getpid(), signal.SIGALRM)
-
-
-def _adjust_previous_timer(
-    previous_timer: tuple[float, float],
-    elapsed_s: float,
-) -> tuple[float, float, bool]:
-    """Return the pre-existing timer's next deadline after elapsed inner work."""
-    previous_remaining_s, previous_interval_s = previous_timer
-    if previous_remaining_s <= 0.0:
-        return 0.0, 0.0, False
-    if previous_interval_s <= 0.0:
-        if elapsed_s < previous_remaining_s:
-            return previous_remaining_s - elapsed_s, 0.0, False
-        return 0.0, 0.0, elapsed_s >= previous_remaining_s
-    if elapsed_s < previous_remaining_s:
-        return previous_remaining_s - elapsed_s, previous_interval_s, False
-
-    elapsed_after_first = elapsed_s - previous_remaining_s
-    remainder_s = elapsed_after_first % previous_interval_s
-    next_remaining_s = (
-        previous_interval_s if remainder_s <= 0.0 else previous_interval_s - remainder_s
-    )
-    return next_remaining_s, previous_interval_s, False
 
 
 def _fail_safe_payload(reason: str) -> str:
