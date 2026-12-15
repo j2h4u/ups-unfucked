@@ -53,7 +53,7 @@ def test_self_test_episode_is_not_learned_on_replay(tmp_path):
     assert writer.ir_observations() == []
 
 
-def test_learning_stops_when_storage_has_a_gap(tmp_path):
+def test_learning_stops_when_storage_has_a_gap(tmp_path, caplog):
     writer = TelemetryJsonlWriter(tmp_path)
     model = _Model()
     allowed = [True]
@@ -64,3 +64,36 @@ def test_learning_stops_when_storage_has_a_gap(tmp_path):
     feedback.completed(_episode(2), BlackoutKind.BLACKOUT_REAL)
     assert len(writer.ir_observations()) == 2
     assert model.apply_calls == []
+    assert "assessment incomplete: storage evidence has a gap" in caplog.text
+
+
+def test_ambiguous_attempt_explains_exclusion(tmp_path, caplog):
+    writer = TelemetryJsonlWriter(tmp_path)
+    feedback = RuntimeFeedback(writer, _Model(), ())
+    episode = _episode(0)
+    start = datetime.fromisoformat(str(episode[0]["at"]).replace("Z", "+00:00"))
+    feedback.record_attempt(start)
+    feedback.completed(episode, None)
+    assert writer.ir_observations() == []
+    assert "self-test attempt provenance is unresolved" in caplog.text
+
+
+def test_gap_after_observation_prevents_model_update(tmp_path, monkeypatch, caplog):
+    writer = TelemetryJsonlWriter(tmp_path)
+    model = _Model()
+    allowed = [True]
+    feedback = RuntimeFeedback(writer, model, (), allowed=lambda: allowed[0])
+    for day in range(2):
+        feedback.completed(_episode(day), None)
+    original = writer.record_ir_observation
+
+    def record_then_gap(observation):
+        result = original(observation)
+        allowed[0] = False
+        return result
+
+    monkeypatch.setattr(writer, "record_ir_observation", record_then_gap)
+    feedback.completed(_episode(2), None)
+    assert len(writer.ir_observations()) == 3
+    assert model.apply_calls == []
+    assert "assessment incomplete: storage evidence has a gap" in caplog.text

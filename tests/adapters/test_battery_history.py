@@ -65,6 +65,17 @@ def test_history_append_refuses_incomplete_tail(tmp_path: Path) -> None:
     assert path.read_text() == '{"kind":'
 
 
+def test_failed_history_rollback_reports_uncertain_commit(tmp_path: Path, monkeypatch) -> None:
+    history = BatteryHistory(tmp_path / "history.jsonl")
+
+    def fail(_fd: int) -> None:
+        raise OSError("sync failed")
+
+    monkeypatch.setattr(os, "fsync", fail)
+    with pytest.raises(OSError, match="rollback is uncertain"):
+        history._append({"kind": "new"})
+
+
 def _observation(status: str, battery_pct: float | None, offset: int) -> PhysicalObservation:
     return PhysicalObservation(
         monotonic_ns=offset * 1_000_000_000,

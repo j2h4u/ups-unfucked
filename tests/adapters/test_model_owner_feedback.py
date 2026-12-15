@@ -64,6 +64,58 @@ def test_failed_write_does_not_publish_candidate(tmp_path, monkeypatch) -> None:
         owner.close()
 
 
+@pytest.mark.parametrize("failure", ["after_replace", "reload"])
+def test_uncertain_write_is_reconciled_before_retry(tmp_path, monkeypatch, failure) -> None:
+    owner = _owner(tmp_path)
+    receipt = {"event_at": "2026-08-22T00:00:00Z"}
+    original_write = schema.files.atomic_write_model
+    original_load = schema.load_target_state
+
+    def write_then_fail(*args, **kwargs):
+        original_write(*args, **kwargs)
+        raise OSError("uncertain write")
+
+    def load_fail(*_args, **_kwargs):
+        raise OSError("uncertain reload")
+
+    try:
+        if failure == "after_replace":
+            monkeypatch.setattr(schema.files, "atomic_write_model", write_then_fail)
+        else:
+            monkeypatch.setattr(schema, "load_target_state", load_fail)
+        with pytest.raises(OSError, match="uncertain"):
+            owner.apply_feedback(ir_k=0.012, event_receipt=receipt)
+        assert owner.current_snapshot().ir_k_v_per_pp == 0.015
+        monkeypatch.setattr(schema.files, "atomic_write_model", original_write)
+        monkeypatch.setattr(schema, "load_target_state", original_load)
+        assert owner.last_feedback()["event_at"] == receipt["event_at"]
+        assert owner.apply_feedback(ir_k=0.010, event_receipt=receipt) == {}
+        assert owner.current_snapshot().ir_k_v_per_pp == 0.012
+    finally:
+        owner.close()
+
+
+def test_reopened_owner_syncs_receipt_before_exposing_it(tmp_path, monkeypatch) -> None:
+    owner = _owner(tmp_path)
+    receipt = {"event_at": "2026-08-22T00:00:00Z"}
+    owner.apply_feedback(ir_k=0.012, event_receipt=receipt)
+    owner.close()
+    owner = ModelOwner.open_runtime(tmp_path / "model.json")
+    sync = schema.files.sync_directory
+
+    def fail(_path):
+        raise OSError("directory sync unavailable")
+
+    try:
+        monkeypatch.setattr(schema.files, "sync_directory", fail)
+        with pytest.raises(OSError, match="sync unavailable"):
+            owner.last_feedback()
+        monkeypatch.setattr(schema.files, "sync_directory", sync)
+        assert owner.last_feedback()["event_at"] == receipt["event_at"]
+    finally:
+        owner.close()
+
+
 def test_concurrent_feedback_writes_remain_serialized(tmp_path, monkeypatch) -> None:
     owner = _owner(tmp_path)
     entered, release = threading.Event(), threading.Event()

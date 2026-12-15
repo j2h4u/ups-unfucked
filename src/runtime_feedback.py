@@ -1,5 +1,6 @@
 """Replay durable outage evidence and commit model feedback in order."""
 
+import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 from datetime import datetime
@@ -7,6 +8,7 @@ from datetime import datetime
 from src.application.feedback import (
     QUICK_SELF_TEST_ATTRIBUTION_WINDOW_S,
     FeedbackEvidence,
+    FeedbackPlan,
     closed_episodes,
     event_start,
     plan_ir_feedback,
@@ -15,6 +17,7 @@ from src.domain.time import utc_second
 from src.domain.values import BlackoutKind
 
 _FIELD = "physics.ir_compensation.k_volts_per_percent"
+_LOG = logging.getLogger(__name__)
 
 
 class RuntimeFeedback:
@@ -67,14 +70,17 @@ class RuntimeFeedback:
             if at is not None:
                 self._kinds[utc_second(at)] = "self_test"
             return
-        evidence = FeedbackEvidence(self._kinds, self._attempts, self._records, self._observations)
-        plan = plan_ir_feedback(
-            episode, evidence, self._model.current_snapshot(), QUICK_SELF_TEST_ATTRIBUTION_WINDOW_S
-        )
+        if not self._eligible(episode):
+            return
+        plan = self._plan(episode)
         if plan is None:
             return
         if plan.observation is not None:
             if not self._allowed():
+                _LOG.warning(
+                    "feedback assessment incomplete: storage evidence has a gap at %s",
+                    plan.event_at,
+                )
                 return
             self._writer.record_ir_observation(plan.observation)
             self._observations.append(asdict(plan.observation))
@@ -82,6 +88,9 @@ class RuntimeFeedback:
         if plan.proposal is None:
             return
         if not self._allowed():
+            _LOG.warning(
+                "feedback assessment incomplete: storage evidence has a gap at %s", plan.event_at
+            )
             return
         proposal = plan.proposal
         changes = self._model.apply_feedback(
@@ -97,6 +106,26 @@ class RuntimeFeedback:
         )
         if changes:
             self._recover_receipt()
+
+    def _eligible(self, episode: Sequence[Mapping[str, object]]) -> bool:
+        start = event_start(episode)
+        if not self._allowed():
+            _LOG.warning("feedback assessment incomplete: storage evidence has a gap at %s", start)
+            return False
+        return True
+
+    def _plan(self, episode: Sequence[Mapping[str, object]]) -> FeedbackPlan | None:
+        evidence = FeedbackEvidence(self._kinds, self._attempts, self._records, self._observations)
+        plan = plan_ir_feedback(
+            episode, evidence, self._model.current_snapshot(), QUICK_SELF_TEST_ATTRIBUTION_WINDOW_S
+        )
+        if plan == "ambiguous_attempt":
+            _LOG.warning(
+                "feedback excluded: self-test attempt provenance is unresolved at %s",
+                event_start(episode),
+            )
+            return None
+        return plan
 
     def _recover_receipt(self) -> None:
         last_feedback = getattr(self._model, "last_feedback", None)

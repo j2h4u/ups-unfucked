@@ -271,8 +271,11 @@ class BatteryHistory:
             except OSError:
                 self._kind_index = None
                 self._episodes = None
-                os.ftruncate(fd, start)
-                os.fsync(fd)
+                try:
+                    os.ftruncate(fd, start)
+                    os.fsync(fd)
+                except OSError as rollback_error:
+                    raise OSError("history append rollback is uncertain") from rollback_error
                 raise
         finally:
             os.close(fd)

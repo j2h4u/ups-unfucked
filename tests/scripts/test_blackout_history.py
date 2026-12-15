@@ -67,6 +67,22 @@ def test_day_is_half_open_at_next_midnight(tmp_path: Path) -> None:
     )
 
 
+def test_mixed_battery_flags_precede_online_and_neutral_continues(tmp_path: Path) -> None:
+    module = _script()
+    path = _write(
+        tmp_path,
+        [
+            _row("2026-01-01T00:00:00Z", "OL OB", 90.0),
+            _row("2026-01-01T00:00:01Z", "UNKNOWN", 90.0),
+            _row("2026-01-01T00:00:02Z", "OL", 90.0),
+        ],
+    )
+    start, end = module._period(module._parser().parse_args(["--year", "2026"]))
+    assert module._episodes(path, start, end) == (
+        ("2026-01-01T00:00:00Z", "2026-01-01T00:00:02Z", "unknown"),
+    )
+
+
 def test_history_classification_overrides_ambiguous_raw_status(tmp_path: Path) -> None:
     module = _script()
     path = _write(
