@@ -5,32 +5,31 @@ from __future__ import annotations
 import logging
 import math
 import os
-import stat
 import time
-import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from threading import Lock
 from typing import Callable
 
+from src.adapters.atomic_file import atomic_write_text as _atomic_write_text
+from src.adapters.deadline import SafetyPublicationError
+from src.adapters.deadline import run_with_deadline as _run_with_deadline
 from src.application.publication_freshness import (
     MIN_TELEMETRY_LOSS_GRACE_S,
+    PollPublicationContext,
     PublicationFreshness,
     PublicationFreshnessState,
     PublicationFreshnessTracker,
+    publication_grace_s,
 )
-from src.application.safety import SafetyCalculation, SafetyPublication
+from src.application.safety import SafetyCalculation as SafetyCalculation
+from src.application.safety import SafetyPublication, make_safety_publication
 from src.domain.recharge import recharge_eligible
-from src.domain.safety_policy import SAFETY_LB_FLOOR_MINUTES, validate_shutdown_threshold_minutes
-from src.domain.values import (
-    BlackoutKind,
-    FrozenModelSnapshot,
-    PhysicalObservation,
-)
-from src.virtual_ups_exporter.atomic_publication_cleanup import cleanup_atomic_publication
-from src.virtual_ups_exporter.deadline import SafetyPublicationError
-from src.virtual_ups_exporter.deadline import run_with_deadline as _run_with_deadline
+from src.domain.safety_policy import NUT_STATUS_LOW_BATTERY, validate_shutdown_threshold_minutes
+from src.domain.values import BlackoutKind as BlackoutKind
+from src.domain.values import FrozenModelSnapshot as FrozenModelSnapshot
+from src.domain.values import PhysicalObservation, TrackingEvidence
 
 MAX_VIRTUAL_UPS_BYTES = 16 * 1024
 MAX_NUT_VALUE_TEXT = 512
@@ -46,71 +45,6 @@ PUBLICATION_DEADLINE_SEC = 10.0
 # halves the quantization error before presenting a necessarily approximate ETA.
 RECHARGE_ETA_MIN_GAIN_PERCENT = 2.0
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True, slots=True)
-class PollPublicationContext:
-    observation: PhysicalObservation
-    snapshot: FrozenModelSnapshot
-    calculation: SafetyCalculation
-    poll_latency_ms: float
-    shutdown_threshold_minutes: int = 5
-
-
-def _publication_grace_s(context: PollPublicationContext, baseline_s: float) -> float:
-    observation = context.observation
-    status = set(observation.raw_status.split())
-    runtime = context.calculation.runtime_minutes
-    model = context.snapshot
-    fallback_s = baseline_s
-    if context.calculation.event_class != BlackoutKind.ONLINE and math.isfinite(runtime):
-        threshold = (
-            context.shutdown_threshold_minutes
-            if context.calculation.event_class == BlackoutKind.BLACKOUT_REAL
-            else SAFETY_LB_FLOOR_MINUTES
-        )
-        fallback_s = min(baseline_s, max(0.0, (runtime - threshold) * 60.0))
-    values = (observation.battery_voltage_v, observation.load_percent, observation.battery_pct)
-    if any(value is None or not math.isfinite(value) for value in values):
-        return fallback_s
-    assert observation.battery_voltage_v is not None
-    assert observation.load_percent is not None
-    assert observation.battery_pct is not None
-    if not (
-        observation.battery_voltage_v > 0
-        and 0 < observation.load_percent <= 100
-        and 0 <= observation.battery_pct <= 100
-        and math.isfinite(runtime)
-        and runtime > 0
-        and all(
-            math.isfinite(value) and value > 0
-            for value in (
-                model.rated_capacity_ah,
-                model.nominal_voltage_v,
-                model.nominal_power_watts,
-                model.peukert_exponent,
-            )
-        )
-        and math.isfinite(model.ir_k_v_per_pp)
-        and math.isfinite(model.ir_reference_load_percent)
-    ):
-        return fallback_s
-    online = (
-        context.calculation.event_class == BlackoutKind.ONLINE
-        and status == {"OL"}
-        and observation.battery_pct == 100
-    )
-    outage = (
-        context.calculation.event_class == BlackoutKind.BLACKOUT_REAL
-        and "OB" in status
-        and status <= {"OB", "DISCHRG"}
-    )
-    if not online and not outage:
-        return fallback_s
-    surplus_s = max(0.0, (runtime - context.shutdown_threshold_minutes) * 60.0)
-    cap_s = (context.shutdown_threshold_minutes - SAFETY_LB_FLOOR_MINUTES) * 60.0
-    grace_s = min(cap_s, max(baseline_s, surplus_s / 4.0))
-    return min(grace_s, surplus_s) if outage else grace_s
 
 
 @dataclass(slots=True)
@@ -152,7 +86,7 @@ class RechargeEtaEstimator:
 
 @dataclass(frozen=True, slots=True)
 class _WaitingForLive:
-    archive: tuple[PhysicalObservation, PhysicalObservation] | None = None
+    archive: tuple[TrackingEvidence, TrackingEvidence] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,7 +121,6 @@ class VirtualUpsExporter:
         self._publication_deadline_s = publication_deadline_s
         self._monotonic_clock = monotonic_clock
         self._lock = Lock()
-        self._staged: PollPublicationContext | None = None
         self._last_publication: SafetyPublication | None = None
         self._last_error: str | None = None
         self._poll_error: str | None = None
@@ -205,7 +138,7 @@ class VirtualUpsExporter:
         )
         self._recharge_join: _WaitingForLive | _WaitingForArchive | _Settled = _WaitingForLive()
 
-    def restore_recharge_start(self, start: PhysicalObservation, last: PhysicalObservation) -> None:
+    def restore_recharge_start(self, start: TrackingEvidence, last: TrackingEvidence) -> None:
         """Restore an archived charge only if it joins the current charge."""
         with self._lock:
             state = self._recharge_join
@@ -215,7 +148,7 @@ class VirtualUpsExporter:
                 self._restore_recharge_if_contiguous(state.first, start, last)
 
     def _restore_recharge_if_contiguous(
-        self, first: PhysicalObservation, start: PhysicalObservation, last: PhysicalObservation
+        self, first: PhysicalObservation, start: TrackingEvidence, last: TrackingEvidence
     ) -> None:
         self._recharge_join = _Settled()
         if not all(recharge_eligible(item) for item in (first, start, last)):
@@ -252,22 +185,14 @@ class VirtualUpsExporter:
         else:
             self._restore_recharge_if_contiguous(observation, *state.archive)
 
-    def stage(self, context: PollPublicationContext) -> None:
-        """Freeze the physical/model context consumed by the next publication."""
+    def publish(self, context: PollPublicationContext) -> SafetyPublication:
+        """Atomically publish and return the result derived from one poll."""
         if not math.isfinite(context.poll_latency_ms) or context.poll_latency_ms < 0.0:
             raise ValueError("poll_latency_ms must be finite and non-negative")
         validate_shutdown_threshold_minutes(context.shutdown_threshold_minutes)
+        publication = make_safety_publication(context.observation, context.calculation)
         with self._lock:
-            self._staged = context
-
-    def publish(self, publication: SafetyPublication) -> None:
-        """Atomically replace the dummy-ups device file for one complete poll."""
-        with self._lock:
-            context = self._staged
-            if context is None:
-                raise SafetyPublicationError("safety publication has no staged physical context")
             try:
-                self._validate_publication(context, publication)
                 metrics = self._virtual_metrics(context, publication)
                 payload = "".join(
                     f"{key}: {_nut_value(value) if value is not None else ''}\n"
@@ -294,10 +219,10 @@ class VirtualUpsExporter:
                 self._monotonic_clock(),
                 max_age_s=max(
                     MIN_TELEMETRY_LOSS_GRACE_S,
-                    _publication_grace_s(context, self._max_publication_age_s),
+                    publication_grace_s(context, self._max_publication_age_s),
                 ),
             )
-            self._staged = None
+            return publication
 
     def handle_poll_failure(
         self,
@@ -328,7 +253,7 @@ class VirtualUpsExporter:
                     freshness.fail_safe_active,
                 )
             publication = self._last_publication
-            if publication is not None and "LB" in publication.virtual_status_token.split():
+            if publication is not None and publication.virtual_lb_source is not None:
                 if freshness.state == PublicationFreshnessState.STALE_FAILED:
                     self._recharge_eta.reset()
                 return freshness
@@ -343,7 +268,6 @@ class VirtualUpsExporter:
                 # physical observation, keep the output absent and retry in
                 # this process; synthetic LB would create a false shutdown.
                 self._freshness_tracker.mark_stale(fail_safe_active=False)
-                self._staged = None
                 return self._freshness_locked(self._monotonic_clock() if now is None else now)
             reason = freshness.reason or self._last_error or "poll unavailable"
             payload = _fail_safe_payload(reason)
@@ -366,7 +290,6 @@ class VirtualUpsExporter:
                 reason,
                 extra={"event_type": "safety_telemetry_loss_lb"},
             )
-            self._staged = None
             return self._freshness_locked(self._monotonic_clock() if now is None else now)
 
     def freshness(self, *, now: float | None = None) -> PublicationFreshness:
@@ -428,7 +351,7 @@ class VirtualUpsExporter:
         self._observe_recharge_for_restore(observation)
         recharge_eta_seconds = self._recharge_eta.estimate_seconds(observation)
         online = "OL" in raw_status and not raw_status.intersection({"OB", "CAL"})
-        if online and "CHRG" in raw_status:
+        if online and "CHRG" in raw_status and "DISCHRG" not in raw_status:
             # Charger voltage is not open-circuit battery voltage, so the
             # voltage model invents a high SoC and runtime while recharging.
             # The UPS charge counter is the only direct estimate available in
@@ -478,7 +401,6 @@ class VirtualUpsExporter:
         self._poll_error = _bounded_error(error)
         self._refresh_error_locked()
         self._freshness_tracker.mark_stale(fail_safe_active=False)
-        self._staged = None
         try:
             _run_with_deadline(
                 self._invalidate_output_locked,
@@ -520,20 +442,6 @@ class VirtualUpsExporter:
         finally:
             os.close(directory_fd)
 
-    @staticmethod
-    def _validate_publication(
-        context: PollPublicationContext,
-        publication: SafetyPublication,
-    ) -> None:
-        calculation = context.calculation
-        observation = context.observation
-        if publication.virtual_status_token != calculation.virtual_status:
-            raise SafetyPublicationError("publication status disagrees with staged calculation")
-        if publication.modeled_runtime_minutes != calculation.runtime_minutes:
-            raise SafetyPublicationError("publication runtime disagrees with staged calculation")
-        if publication.raw_status != observation.raw_status:
-            raise SafetyPublicationError("publication raw status disagrees with staged observation")
-
 
 def _nut_value(value: object) -> str:
     if isinstance(value, bool):
@@ -546,97 +454,6 @@ def _nut_value(value: object) -> str:
     if not text:
         raise ValueError("NUT metric must not be empty")
     return text[:MAX_NUT_VALUE_TEXT]
-
-
-def _atomic_write_text(path: Path, text: str, *, mode: int, byte_limit: int) -> None:
-    raw = text.encode("utf-8")
-    if len(raw) > byte_limit:
-        raise ValueError(f"publication exceeds {byte_limit} bytes")
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.is_symlink():
-        raise OSError("publication target is a symlink")
-    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
-    flags |= getattr(os, "O_NOFOLLOW", 0)
-    descriptor: int | None = None
-    temporary_identity: tuple[int, int] | None = None
-    primary_error: BaseException | None = None
-    try:
-        descriptor = os.open(temporary, flags, 0o600)
-        temporary_identity, validation_error = _inspect_publication_temporary(
-            descriptor,
-            temporary,
-        )
-        if validation_error is not None:
-            raise validation_error
-        os.fchmod(descriptor, mode)
-        view = memoryview(raw)
-        while view:
-            written = os.write(descriptor, view)
-            if written <= 0:
-                raise OSError("short publication write")
-            view = view[written:]
-        os.fdatasync(descriptor)
-        os.close(descriptor)
-        descriptor = None
-        os.replace(temporary, path)
-        directory_fd = os.open(
-            path.parent,
-            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0),
-        )
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
-    except BaseException as exc:
-        primary_error = exc
-        raise
-    finally:
-        cleanup_atomic_publication(
-            temporary,
-            descriptor,
-            temporary_identity,
-            primary_error,
-        )
-
-
-def _inspect_publication_temporary(
-    descriptor: int,
-    temporary: Path,
-) -> tuple[tuple[int, int] | None, OSError | None]:
-    """Inspect both ownership views, retaining one exact identity if proven."""
-    descriptor_identity: tuple[int, int] | None = None
-    path_identity: tuple[int, int] | None = None
-    first_error: OSError | None = None
-
-    try:
-        descriptor_stat = os.fstat(descriptor)
-        if not stat.S_ISREG(descriptor_stat.st_mode):
-            raise OSError("publication temporary descriptor is not a regular file")
-        descriptor_identity = (descriptor_stat.st_dev, descriptor_stat.st_ino)
-    except OSError as exc:
-        first_error = exc
-
-    try:
-        opened_stat = os.lstat(temporary)
-        if not stat.S_ISREG(opened_stat.st_mode):
-            raise OSError("publication temporary target is not a regular file")
-        path_identity = (opened_stat.st_dev, opened_stat.st_ino)
-    except OSError as exc:
-        if first_error is None:
-            first_error = exc
-
-    if (
-        descriptor_identity is not None
-        and path_identity is not None
-        and descriptor_identity != path_identity
-        and first_error is None
-    ):
-        first_error = OSError("publication temporary descriptor changed")
-
-    identity = descriptor_identity if descriptor_identity is not None else path_identity
-    return identity, first_error
 
 
 def _write_with_deadline(
@@ -657,7 +474,7 @@ def _write_with_deadline(
 
 def _fail_safe_payload(reason: str) -> str:
     metrics = {
-        "ups.status": "OB DISCHRG LB",
+        "ups.status": NUT_STATUS_LOW_BATTERY,
         "battery.runtime": 0,
         "battery.charge": 0,
         "battery.recharge.runtime": 0,

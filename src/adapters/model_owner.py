@@ -11,6 +11,7 @@ from src.adapters import model_state_persistence as files
 from src.adapters import model_state_schema as schema
 from src.battery_math.constants import NOMINAL_POWER_WATTS, NOMINAL_VOLTAGE, RATED_CAPACITY_AH
 from src.battery_math.lut import FrozenLut, LutPoint
+from src.domain.feedback_receipt import IR_FIELD
 from src.domain.time import utc_second
 from src.domain.values import FrozenModelSnapshot
 
@@ -81,6 +82,22 @@ class ModelOwner:
     def current_snapshot(self) -> FrozenModelSnapshot:
         with self._snapshot_lock:
             return self._snapshot
+
+    def apply_ir_feedback(self, proposal, event_at: str) -> bool:
+        """Apply an IR proposal together with its durable recovery receipt."""
+        return bool(
+            self.apply_feedback(
+                ir_k=proposal.to_value,
+                event_receipt={
+                    "event_at": event_at,
+                    "evidence_at": proposal.evidence_at,
+                    "reason": proposal.reason,
+                    "field_metadata": {
+                        IR_FIELD: {"evidence_at": proposal.evidence_at, "reason": proposal.reason}
+                    },
+                },
+            )
+        )
 
     def apply_feedback(
         self,

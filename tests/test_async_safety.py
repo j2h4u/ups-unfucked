@@ -59,6 +59,20 @@ def _daemon_with_repository(tmp_path, observations, publisher, clocks):
     return daemon
 
 
+def test_ready_is_retried_when_notifier_reports_failure(tmp_path):
+    sent = []
+    daemon = _daemon_with_repository(
+        tmp_path,
+        (),
+        _Publisher(),
+        RuntimeClocks(notify=lambda message: sent.append(message) or False),
+    )
+    daemon._running = True
+    assert not daemon._notify_iteration(True, False)
+    assert not daemon._notify_iteration(True, False)
+    assert sent.count("READY=1") == 2
+
+
 def test_startup_failure_cleans_up_without_ready_and_preserves_primary_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -131,7 +145,7 @@ def test_run_keeps_safety_and_watchdog_live_during_long_storage_stall(
         tmp_path,
         observations,
         publisher,
-        RuntimeClocks(lambda: now[0], sleep, notifications.append),
+        RuntimeClocks(lambda: now[0], sleep, lambda message: notifications.append(message) or True),
     )
     errors: list[BaseException] = []
 

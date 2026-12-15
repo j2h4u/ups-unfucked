@@ -85,6 +85,22 @@ def canonical_json(state: Mapping[str, Any]) -> str:
     )
 
 
+def normalize_legacy_state(state: Any, *, source: str) -> bool:
+    """Remove recognized obsolete assumptions and validate the resulting model."""
+    changed = False
+    if isinstance(state, dict):
+        for key in ("soh", "lut"):
+            if key in state:
+                del state[key]
+                changed = True
+        physics = state.get("physics")
+        if isinstance(physics, dict) and "peukert_exponent" in physics:
+            del physics["peukert_exponent"]
+            changed = True
+    validate_target_state(state, source=source)
+    return changed
+
+
 def validate_target_state(state: Mapping[str, Any], *, source: str = "model.json") -> None:
     """Validate the exact post-transform schema without mutating it."""
     _validate_target_object(state, source=source)

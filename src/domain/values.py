@@ -18,9 +18,14 @@ class BlackoutKind(StrEnum):
     UNKNOWN = "unknown"
 
 
+def status_flags(status: object) -> frozenset[str]:
+    """Interpret physical status tokens without assigning event continuity."""
+    return frozenset(str(status).split())
+
+
 def confirmed_outage(status: object, input_v: object) -> bool:
     """Only hard on-battery evidence establishes an outage in recovered raw data."""
-    return "OB" in str(status).split() and input_v == 0
+    return "OB" in status_flags(status) and input_v == 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +40,21 @@ class PhysicalObservation:
     runtime_s: float | None = None
     output_v: float | None = None
     acquisition_start_ns: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TrackingEvidence:
+    """Archived physical readings without a process-local clock."""
+
+    wall_time_utc: datetime
+    raw_status: str
+    battery_voltage_v: float | None
+    load_percent: float | None
+    input_voltage_v: float | None
+    battery_pct: float | None
+    runtime_s: float | None
+    output_v: float | None
+    timestamp: str
 
 
 @dataclass(frozen=True, slots=True)

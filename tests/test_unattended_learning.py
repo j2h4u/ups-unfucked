@@ -4,8 +4,10 @@ from datetime import datetime, timedelta
 import pytest
 
 from src.adapters.model_owner import ModelOwner
+from src.adapters.telemetry_evidence import evidence_from_row
 from src.adapters.telemetry_jsonl import TelemetryJsonlWriter
 from src.application.episode_tracker import EpisodeTracker
+from src.application.feedback import learning_evidence
 from src.domain.model_feedback import extract_ir_observation
 from src.domain.values import BlackoutKind, PhysicalObservation
 from src.runtime_feedback import RuntimeFeedback
@@ -27,17 +29,23 @@ def test_learning_survives_restart_and_uses_evidence_once(tmp_path) -> None:
     writer = TelemetryJsonlWriter(tmp_path)
     feedback = RuntimeFeedback(writer, model, writer.restore_records())
     for episode in episodes[:3]:
-        feedback.completed(episode, BlackoutKind.BLACKOUT_REAL)
+        feedback.completed(
+            tuple(evidence_from_row(row) for row in episode), BlackoutKind.BLACKOUT_REAL
+        )
     assert model.apply_calls == []
 
     restarted_writer = TelemetryJsonlWriter(tmp_path)
     restarted = RuntimeFeedback(restarted_writer, model, restarted_writer.restore_records())
     for episode in episodes:
-        restarted.completed(episode, BlackoutKind.BLACKOUT_REAL)
+        restarted.completed(
+            tuple(evidence_from_row(row) for row in episode), BlackoutKind.BLACKOUT_REAL
+        )
     assert model.ir_k == pytest.approx(0.013)
     assert len(model.apply_calls) == 1
     for episode in episodes:
-        restarted.completed(episode, BlackoutKind.BLACKOUT_REAL)
+        restarted.completed(
+            tuple(evidence_from_row(row) for row in episode), BlackoutKind.BLACKOUT_REAL
+        )
     assert len(model.apply_calls) == 1
     rows = [json.loads(line) for line in (tmp_path / "history.jsonl").read_text().splitlines()]
     assert sum(row["kind"] == "ir_observation" for row in rows) == 4
@@ -50,18 +58,24 @@ def test_replay_does_not_apply_future_evidence_to_old_event(tmp_path) -> None:
     episodes = tuple(_episode(day, -0.24) for day in range(3))
     writer = TelemetryJsonlWriter(tmp_path)
     for episode in episodes:
-        observation = extract_ir_observation(episode)
+        observation = extract_ir_observation(
+            learning_evidence(tuple(evidence_from_row(row) for row in episode))
+        )
         assert observation is not None
         writer.record_ir_observation(observation)
     model = _Model()
     feedback = RuntimeFeedback(writer, model, writer.restore_records())
     for episode in episodes:
-        feedback.completed(episode, BlackoutKind.BLACKOUT_REAL)
+        feedback.completed(
+            tuple(evidence_from_row(row) for row in episode), BlackoutKind.BLACKOUT_REAL
+        )
     assert len(model.apply_calls) == 1
     assert model.receipt is not None
     assert model.receipt["event_at"] == "2026-08-24T00:00:00Z"
     for episode in episodes:
-        feedback.completed(episode, BlackoutKind.BLACKOUT_REAL)
+        feedback.completed(
+            tuple(evidence_from_row(row) for row in episode), BlackoutKind.BLACKOUT_REAL
+        )
     assert len(model.apply_calls) == 1
 
 

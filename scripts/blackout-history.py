@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.adapters.battery_history import canonical_timestamp
 from src.adapters.jsonl_errors import EventStoreError
 from src.adapters.minimal_event_file import read
+from src.domain.values import status_flags
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -70,7 +71,7 @@ def _episodes(
         raise ValueError("telemetry journal is empty; history is unavailable")
     for value in records:
         at = str(value["at"])
-        flags = frozenset(str(value["status"]).split())
+        flags = status_flags(value["status"])
         if "OB" in flags or "CAL" in flags:
             active = active or at
         elif active is not None and "OL" in flags:

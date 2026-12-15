@@ -12,6 +12,12 @@ class SafetyPublicationError(RuntimeError):
     """The complete virtual safety state could not be published atomically."""
 
 
+class DeadlineExceeded(TimeoutError):
+    def __init__(self, name: str, duration: float) -> None:
+        super().__init__(f"{name} exceeded {duration:.3f}s deadline")
+        self.operation_name = name
+
+
 class _AlarmOwner:
     def __init__(self) -> None:
         self.handler = signal.getsignal(signal.SIGALRM)
@@ -31,7 +37,7 @@ class _AlarmOwner:
         now = time.monotonic()
         deadline, name, duration = min(self.deadlines)
         if deadline <= now or self.prior_due is None or self.prior_due > now:
-            raise TimeoutError(f"{name} exceeded {duration:.3f}s deadline")
+            raise DeadlineExceeded(name, duration)
         self._deliver_prior(signum, frame, now)
         self.arm()
 

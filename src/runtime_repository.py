@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum, auto
 
+from src.adapters.telemetry_evidence import evidence_from_row
 from src.adapters.telemetry_jsonl import TelemetryJsonlWriter
 from src.application.episode_tracker import EpisodeTracker, EpisodeUpdate
 from src.application.errors import UncertainAppendError
@@ -255,7 +256,7 @@ class RuntimeRepository:
                 writer = TelemetryJsonlWriter(self._config.model_dir)
                 records = writer.restore_records()
                 tracker = EpisodeTracker(silent_window_sec=self._config.ema_window_sec)
-                tracker.restore(records)
+                tracker.restore(tuple(evidence_from_row(row) for row in records))
                 start, last = tracker.recharge_start(), tracker.recharge_last()
                 if start is not None and last is not None:
                     self._restore_recharge(start, last)

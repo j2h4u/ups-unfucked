@@ -4,10 +4,76 @@ import math
 from dataclasses import dataclass
 from enum import StrEnum
 
-from src.application.safety import SAFETY_LB_FLOOR_MINUTES
+from src.application.safety import SAFETY_LB_FLOOR_MINUTES, SafetyCalculation
 from src.domain.safety_policy import validate_shutdown_threshold_minutes
+from src.domain.values import BlackoutKind, FrozenModelSnapshot, PhysicalObservation
 
 MIN_TELEMETRY_LOSS_GRACE_S = 30.0
+
+
+@dataclass(frozen=True, slots=True)
+class PollPublicationContext:
+    observation: PhysicalObservation
+    snapshot: FrozenModelSnapshot
+    calculation: SafetyCalculation
+    poll_latency_ms: float
+    shutdown_threshold_minutes: int = 5
+
+
+def publication_grace_s(context: PollPublicationContext, baseline_s: float) -> float:
+    observation = context.observation
+    status = set(observation.raw_status.split())
+    runtime = context.calculation.runtime_minutes
+    model = context.snapshot
+    fallback_s = baseline_s
+    if context.calculation.event_class != BlackoutKind.ONLINE and math.isfinite(runtime):
+        threshold = (
+            context.shutdown_threshold_minutes
+            if context.calculation.event_class == BlackoutKind.BLACKOUT_REAL
+            else SAFETY_LB_FLOOR_MINUTES
+        )
+        fallback_s = min(baseline_s, max(0.0, (runtime - threshold) * 60.0))
+    values = (observation.battery_voltage_v, observation.load_percent, observation.battery_pct)
+    if any(value is None or not math.isfinite(value) for value in values):
+        return fallback_s
+    assert observation.battery_voltage_v is not None
+    assert observation.load_percent is not None
+    assert observation.battery_pct is not None
+    if not (
+        observation.battery_voltage_v > 0
+        and 0 < observation.load_percent <= 100
+        and 0 <= observation.battery_pct <= 100
+        and math.isfinite(runtime)
+        and runtime > 0
+        and all(
+            math.isfinite(value) and value > 0
+            for value in (
+                model.rated_capacity_ah,
+                model.nominal_voltage_v,
+                model.nominal_power_watts,
+                model.peukert_exponent,
+            )
+        )
+        and math.isfinite(model.ir_k_v_per_pp)
+        and math.isfinite(model.ir_reference_load_percent)
+    ):
+        return fallback_s
+    online = (
+        context.calculation.event_class == BlackoutKind.ONLINE
+        and status == {"OL"}
+        and observation.battery_pct == 100
+    )
+    outage = (
+        context.calculation.event_class == BlackoutKind.BLACKOUT_REAL
+        and "OB" in status
+        and status <= {"OB", "DISCHRG"}
+    )
+    if not online and not outage:
+        return fallback_s
+    surplus_s = max(0.0, (runtime - context.shutdown_threshold_minutes) * 60.0)
+    cap_s = (context.shutdown_threshold_minutes - SAFETY_LB_FLOOR_MINUTES) * 60.0
+    grace_s = min(cap_s, max(baseline_s, surplus_s / 4.0))
+    return min(grace_s, surplus_s) if outage else grace_s
 
 
 class PublicationFreshnessState(StrEnum):

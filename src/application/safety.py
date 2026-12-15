@@ -59,6 +59,27 @@ class SafetyCalculation:
     event_class: BlackoutKind
 
 
+class RawLowConfirmation:
+    """Confirm raw low reserve continuously before overriding smoothing."""
+
+    def __init__(self) -> None:
+        self._since: float | None = None
+
+    def reset(self) -> None:
+        self._since = None
+
+    def select(
+        self, smoothed: SafetyCalculation, raw: SafetyCalculation, latch: SafetyLatch, now: float
+    ) -> SafetyCalculation:
+        if not raw.next_latch.virtual_lb or latch.virtual_lb:
+            self.reset()
+        elif self._since is None:
+            self._since = now
+        elif now - self._since >= 2.0 and not smoothed.next_latch.virtual_lb:
+            return raw
+        return smoothed
+
+
 @dataclass(frozen=True, slots=True)
 class SafetyPublication:
     """Complete safety output; raw firmware LB is diagnostic-only."""
@@ -67,7 +88,6 @@ class SafetyPublication:
     raw_status: str
     raw_lb_observed: bool
     event_class: BlackoutKind
-    modeled_runtime_minutes: float
     modeled_lb: bool
     hard_floor_lb: bool
     virtual_lb_source: VirtualLbSource | None
@@ -137,7 +157,6 @@ def make_safety_publication(
         raw_status=observation.raw_status,
         raw_lb_observed=raw_lb_observed(observation),
         event_class=calculation.event_class,
-        modeled_runtime_minutes=calculation.runtime_minutes,
         modeled_lb=calculation.modeled_lb,
         hard_floor_lb=calculation.hard_floor_lb,
         virtual_lb_source=calculation.virtual_lb_source,

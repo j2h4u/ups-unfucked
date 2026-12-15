@@ -1,10 +1,14 @@
 import json
+import logging
+import sys
+import types
 from types import SimpleNamespace
 
 import pytest
 
 from scripts import ups_notifications as notifications
 from scripts import ups_usb_watch
+from src import monitor_config
 
 
 @pytest.fixture(autouse=True)
@@ -90,6 +94,50 @@ def test_ambiguous_line_is_not_an_edge(monkeypatch, capsys):
     ups_usb_watch.watch(["Safety poll ready Safety poll unavailable: x"])
     assert not events
     assert not capsys.readouterr().out
+
+
+def test_explicit_edge_takes_precedence_over_legacy_text():
+    assert ups_usb_watch.edge("WARNING - UPS_POLL_EDGE=loss renamed Safety poll ready") == "loss"
+    assert (
+        ups_usb_watch.edge("INFO - UPS_POLL_EDGE=recovery renamed Safety poll unavailable: x")
+        == "recovery"
+    )
+    assert ups_usb_watch.edge("UPS_POLL_EDGE=loss renamed") == "loss"
+
+
+@pytest.mark.parametrize("journal", [True, False])
+def test_configured_logging_formats_edge_for_journal_cat(monkeypatch, capsys, journal):
+    lines = []
+
+    class JournalHandler(logging.Handler):
+        def __init__(self, **_kwargs):
+            super().__init__()
+
+        def emit(self, record):
+            lines.append(self.format(record))
+
+    systemd = types.ModuleType("systemd")
+    module = types.ModuleType("systemd.journal")
+    if journal:
+        module.JournalHandler = JournalHandler
+    monkeypatch.setitem(sys.modules, "systemd", systemd)
+    monkeypatch.setitem(sys.modules, "systemd.journal", module)
+    monkeypatch.setattr(monitor_config.logger, "handlers", [])
+    monitor_config.configure_logging()
+    monitor_config.logger.warning("UPS_POLL_EDGE=loss Safety poll unavailable: %s", "error")
+    monitor_config.logger.info("UPS_POLL_EDGE=recovery Safety poll ready")
+    if not journal:
+        lines = capsys.readouterr().err.splitlines()
+    assert [ups_usb_watch.edge(line) for line in lines] == ["loss", "recovery"]
+
+
+def test_failed_initial_loss_is_not_retried_on_duplicate_or_idle(monkeypatch, capsys):
+    events = []
+    monkeypatch.setattr(ups_usb_watch, "observe", lambda event: events.append(event) or False)
+    monkeypatch.setattr(ups_usb_watch, "snapshot", lambda: {})
+    ups_usb_watch.watch(["UPS_POLL_EDGE=loss changed", "UPS_POLL_EDGE=loss changed", None])
+    assert events == ["loss"]
+    assert json.loads(capsys.readouterr().out)["event"] == "loss"
 
 
 def test_real_reservation_recovers_after_write_failure(tmp_path, monkeypatch, capsys):

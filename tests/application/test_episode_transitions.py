@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from src.adapters.battery_history import BatteryHistory
+from src.adapters.telemetry_evidence import evidence_from_row
 from src.adapters.telemetry_jsonl import TelemetryJsonlWriter
 from src.application.episode_tracker import EpisodePhase, EpisodeTracker
 from src.domain.values import BlackoutKind, PhysicalObservation
@@ -177,7 +178,9 @@ def test_generated_persistence_retry_and_restore(
         "blackout" if kind == REAL else "self_test" for kind in (first, second)
     ]
     restored = EpisodeTracker()
-    restored.restore(TelemetryJsonlWriter(tmp_path).restore_records())
+    restored.restore(
+        tuple(evidence_from_row(row) for row in TelemetryJsonlWriter(tmp_path).restore_records())
+    )
     assert restored.phase == EpisodePhase.RECHARGE
     next_update = restored.observe(observation(Event("OL CHRG", 76, ONLINE), 4), ONLINE)
     assert next_update.rows and next_update.completed is None

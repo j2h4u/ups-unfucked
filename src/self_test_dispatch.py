@@ -4,25 +4,24 @@ import logging
 import subprocess
 import threading
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import datetime
 from enum import StrEnum
 
-from src.monitor_config import Config
+from src.application.self_test_eligibility import cooldown_elapsed
 
 logger = logging.getLogger("ups-battery-monitor")
 
 
 def record_due_self_test(
-    config: Config,
+    endpoint_supported: bool,
     now: datetime,
     latest_activity: datetime | None,
     record_attempt: Callable[[datetime], None],
     allowed: Callable[[], bool],
 ) -> bool:
-    if (config.ups_name, config.nut_host, config.nut_port) != ("cyberpower", "localhost", 3493):
+    if not endpoint_supported:
         return False
-    cutoff = now - timedelta(days=14)
-    if (latest_activity is not None and latest_activity >= cutoff) or not allowed():
+    if not cooldown_elapsed(now, latest_activity) or not allowed():
         return False
     record_attempt(now)
     return True

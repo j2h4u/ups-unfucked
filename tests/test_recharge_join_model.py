@@ -11,7 +11,7 @@ from itertools import product
 
 import pytest
 
-from src.application.safety import SafetyInputs, calculate_safety, make_safety_publication
+from src.application.safety import SafetyInputs, calculate_safety
 from src.domain.values import BlackoutKind
 from src.virtual_ups_exporter import PollPublicationContext, VirtualUpsExporter
 from tests.test_safety_freshness import _observation, _snapshot
@@ -63,8 +63,7 @@ def test_join_against_bounded_contract(tmp_path, events):
         observation = replace(
             start, wall_time_utc=start.wall_time_utc + timedelta(seconds=at), battery_pct=34.0
         )
-        exporter.stage(PollPublicationContext(observation, snapshot, calculation, 1.0))
-        exporter.publish(make_safety_publication(observation, calculation))
+        exporter.publish(PollPublicationContext(observation, snapshot, calculation, 1.0))
 
     for event in events:
         if event in {"archive", "bad_archive"}:
@@ -109,8 +108,7 @@ def test_invalid_cycle_always_starts_new_slope(tmp_path, events):
             wall_time_utc=start.wall_time_utc + timedelta(seconds=second),
             battery_pct=percent,
         )
-        exporter.stage(PollPublicationContext(observation, snapshot, calculation, 1.0))
-        exporter.publish(make_safety_publication(observation, calculation))
+        exporter.publish(PollPublicationContext(observation, snapshot, calculation, 1.0))
         return int(
             next(
                 line.split(": ")[1]

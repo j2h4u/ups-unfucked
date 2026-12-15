@@ -11,6 +11,7 @@ exact = true
 path = "src.monitor"
 depends_on = [
     "src.adapters.model_owner",
+    "src.adapters.nut_self_test",
     "src.adapters.nut_telemetry",
     "src.application",
     "src.domain",
@@ -26,22 +27,22 @@ layer = "composition"
 
 [[modules]]
 path = "src.latch_storage"
-depends_on = ["src.application", "src.virtual_ups_exporter"]
+depends_on = ["src.adapters.atomic_file", "src.adapters.deadline", "src.application"]
 layer = "composition"
 
 [[modules]]
 path = "src.self_test_dispatch"
-depends_on = ["src.monitor_config"]
+depends_on = ["src.application"]
 layer = "composition"
 
 [[modules]]
 path = "src.runtime_repository"
-depends_on = ["src.adapters.telemetry_jsonl", "src.application", "src.domain", "src.runtime_feedback"]
+depends_on = ["src.adapters.telemetry_evidence", "src.adapters.telemetry_jsonl", "src.application", "src.domain", "src.runtime_feedback"]
 layer = "composition"
 
 [[modules]]
 path = "src.runtime_feedback"
-depends_on = ["src.application", "src.domain"]
+depends_on = ["src.adapters.telemetry_evidence", "src.application", "src.domain", "src.domain.feedback_receipt"]
 layer = "composition"
 
 [[modules]]
@@ -59,6 +60,21 @@ path = "src.adapters"
 layer = "adapters"
 
 [[modules]]
+path = "src.adapters.atomic_file"
+depends_on = ["src.adapters.atomic_cleanup"]
+layer = "adapters"
+
+[[modules]]
+path = "src.adapters.atomic_cleanup"
+depends_on = []
+layer = "adapters"
+
+[[modules]]
+path = "src.adapters.deadline"
+depends_on = []
+layer = "adapters"
+
+[[modules]]
 path = "src.adapters.jsonl_errors"
 depends_on = ["src.application"]
 layer = "adapters"
@@ -70,7 +86,7 @@ layer = "adapters"
 
 [[modules]]
 path = "src.adapters.battery_history"
-depends_on = ["src.domain"]
+depends_on = ["src.domain", "src.domain.feedback_receipt"]
 layer = "adapters"
 
 [[modules]]
@@ -79,9 +95,15 @@ depends_on = [
     "src.adapters.battery_history",
     "src.adapters.jsonl_errors",
     "src.adapters.minimal_event_file",
+    "src.adapters.telemetry_evidence",
     "src.application",
     "src.domain",
 ]
+layer = "adapters"
+
+[[modules]]
+path = "src.adapters.telemetry_evidence"
+depends_on = ["src.domain"]
 layer = "adapters"
 
 [[modules]]
@@ -91,6 +113,7 @@ depends_on = [
     "src.adapters.model_state_schema",
     "src.battery_math",
     "src.domain",
+    "src.domain.feedback_receipt",
 ]
 layer = "adapters"
 
@@ -110,13 +133,18 @@ depends_on = ["src.domain", "src.nut_client"]
 layer = "adapters"
 
 [[modules]]
+path = "src.adapters.nut_self_test"
+depends_on = []
+layer = "adapters"
+
+[[modules]]
 path = "src.nut_client"
 depends_on = []
 layer = "adapters"
 
 [[modules]]
 path = "src.virtual_ups_exporter"
-depends_on = ["src.application", "src.domain"]
+depends_on = ["src.adapters.atomic_file", "src.adapters.deadline", "src.application", "src.domain"]
 layer = "adapters"
 
 [[modules]]
@@ -127,6 +155,11 @@ layer = "application"
 [[modules]]
 path = "src.domain"
 depends_on = ["src.battery_math"]
+layer = "domain"
+
+[[modules]]
+path = "src.domain.feedback_receipt"
+depends_on = ["src.domain"]
 layer = "domain"
 
 [[modules]]

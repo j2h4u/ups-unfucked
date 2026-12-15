@@ -46,6 +46,16 @@ def _is_protocol_stub(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     )
 
 
+def test_nut_self_test_command_has_one_adapter_owner() -> None:
+    owners = {
+        path
+        for path, tree in _production_trees()
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and node.value == "test.battery.start.quick"
+    }
+    assert owners == {"src/adapters/nut_self_test.py"}
+
+
 def test_jsonl_collaborators_have_local_state_ownership() -> None:
     """The JSONL lanes must not regress to a shared mutable state bag."""
     assert not (SOURCE_ROOT / "adapters" / "jsonl_state.py").exists()

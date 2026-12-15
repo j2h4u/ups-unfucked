@@ -8,7 +8,13 @@ Tests parse and validate the service file directly against systemd.service(5)
 specifications and project OPS requirements.
 """
 
+import os
+import socket
+import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 # Service file path (relative to repo root)
 SERVICE_FILE_PATH = Path(__file__).parent.parent / "systemd" / "ups-battery-monitor.service"
@@ -16,6 +22,92 @@ DRIVER_UNIT_PATH = (
     Path(__file__).parent.parent / "systemd" / "nut-driver@cyberpower-virtual.service"
 )
 DUMMY_CONFIG_PATH = Path(__file__).parent.parent / "config" / "dummy-ups.conf"
+
+
+def test_service_notifier_delivers_to_unix_socket(tmp_path):
+    probe = subprocess.run(
+        ["/usr/bin/python3", "-c", "from systemd.daemon import notify; import src.monitor"],
+        capture_output=True,
+        check=False,
+    )
+    interpreter = "/usr/bin/python3"
+    env = os.environ.copy()
+    if probe.returncode:
+        interpreter = sys.executable
+        package = tmp_path / "systemd"
+        package.mkdir()
+        (package / "__init__.py").write_text("")
+        (package / "daemon.py").write_text(
+            "import os, socket\n"
+            "def notify(message):\n"
+            "    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:\n"
+            "        sock.connect(os.environ['NOTIFY_SOCKET'])\n"
+            "        sock.send(message.encode())\n"
+            "    return True\n"
+        )
+        env["PYTHONPATH"] = os.pathsep.join((str(tmp_path), os.getcwd()))
+    address = str(tmp_path / "notify.sock")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
+        receiver.bind(address)
+        receiver.settimeout(2)
+        result = subprocess.run(
+            [
+                interpreter,
+                "-c",
+                "from types import SimpleNamespace; from src.monitor import MonitorDaemon, sd_notify; "
+                "d = MonitorDaemon.__new__(MonitorDaemon); d._running = True; "
+                "d._notifier = sd_notify; d._publisher = SimpleNamespace(watchdog_healthy=True); "
+                "assert d._notify_iteration(True, False)",
+            ],
+            env={**env, "NOTIFY_SOCKET": address},
+            capture_output=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        assert receiver.recv(100) == b"READY=1"
+        assert receiver.recv(100) == b"WATCHDOG=1"
+        failed = subprocess.run(
+            [
+                interpreter,
+                "-c",
+                "from types import SimpleNamespace; from src.monitor import MonitorDaemon, sd_notify; "
+                "d = MonitorDaemon.__new__(MonitorDaemon); d._running = True; "
+                "d._notifier = sd_notify; d._publisher = SimpleNamespace(watchdog_healthy=True); "
+                "assert not d._notify_iteration(False, False)",
+            ],
+            env={**env, "NOTIFY_SOCKET": address},
+            capture_output=True,
+            check=False,
+        )
+        assert failed.returncode == 0, failed.stderr
+        assert receiver.recv(100) == b"WATCHDOG=1"
+        receiver.settimeout(0.1)
+        with pytest.raises(TimeoutError):
+            receiver.recv(100)
+
+
+def test_missing_systemd_binding_does_not_claim_readiness(tmp_path):
+    address = str(tmp_path / "notify.sock")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
+        receiver.bind(address)
+        receiver.settimeout(0.1)
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                'import sys; sys.modules["systemd"] = None; '
+                "from types import SimpleNamespace; from src.monitor import MonitorDaemon, sd_notify; "
+                "d = MonitorDaemon.__new__(MonitorDaemon); d._running = True; "
+                "d._notifier = sd_notify; d._publisher = SimpleNamespace(watchdog_healthy=True); "
+                "assert not d._notify_iteration(True, False)",
+            ],
+            env={**os.environ, "NOTIFY_SOCKET": address},
+            capture_output=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        with pytest.raises(TimeoutError):
+            receiver.recv(100)
 
 
 def parse_service_file(path):

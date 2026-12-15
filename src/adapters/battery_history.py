@@ -11,6 +11,7 @@ from pathlib import Path
 from statistics import median
 from typing import Any, NotRequired, TypedDict
 
+from src.domain.feedback_receipt import ir_update_cutoff
 from src.domain.time import utc_second
 from src.domain.values import PRE_DISCHARGE_WINDOW_SECONDS, BlackoutKind
 
@@ -106,23 +107,13 @@ class BatteryHistory:
                 self._episodes.append(dict(summary))
 
     def _add_sag_delta(self, summary: EpisodeHistoryRecord) -> None:
-        load = summary.get("load_pct")
-        sag = summary.get("sag_v")
-        if load is None or sag is None:
+        if summary.get("load_pct") is None or summary.get("sag_v") is None:
             return
         self._ensure_index()
         assert self._episodes is not None
-        for previous in reversed(self._episodes):
-            if previous.get("kind") != summary["kind"]:
-                continue
-            previous_load = _finite_float(previous.get("load_pct"))
-            previous_sag = _finite_float(previous.get("sag_v"))
-            if previous_load is None or previous_sag is None:
-                continue
-            if abs(previous_load - load) > 5.0:
-                continue
-            summary["sag_delta_v"] = round(sag - previous_sag, 1)
-            return
+        delta = comparable_sag_delta(summary, self._episodes)
+        if delta is not None:
+            summary["sag_delta_v"] = delta
 
     def ir_observation(
         self,
@@ -162,7 +153,7 @@ class BatteryHistory:
             if not isinstance(record, dict):
                 raise ValueError("history record must be an object")
             if record.get("kind") == "model_update":
-                cutoff = _ir_update_cutoff(record)
+                cutoff = ir_update_cutoff(record)
                 if cutoff is not None:
                     last_update = max(last_update, cutoff) if last_update else cutoff
             elif record.get("kind") == "ir_observation":
@@ -299,6 +290,27 @@ def summarize_episode(
     return _summarize_known_episode(records, physical_kind)
 
 
+def comparable_sag_delta(
+    summary: EpisodeHistoryRecord, episodes: list[dict[str, Any]]
+) -> float | None:
+    """Compare sag with the newest same-kind episode at a similar load."""
+    load, sag = summary.get("load_pct"), summary.get("sag_v")
+    if load is None or sag is None:
+        return None
+    for previous in reversed(episodes):
+        if previous.get("kind") != summary["kind"]:
+            continue
+        previous_load = _finite_float(previous.get("load_pct"))
+        previous_sag = _finite_float(previous.get("sag_v"))
+        if (
+            previous_load is not None
+            and previous_sag is not None
+            and abs(previous_load - load) <= 5.0
+        ):
+            return round(sag - previous_sag, 1)
+    return None
+
+
 def _summarize_known_episode(
     records: list[dict[str, Any]], physical_kind: BlackoutKind | str | None
 ) -> EpisodeHistoryRecord | None:
@@ -311,22 +323,7 @@ def _summarize_known_episode(
     end_at = _parse_timestamp(str(discharge[-1].get("at")))
     start = canonical_timestamp(str(discharge[0].get("at")))
     duration = max(0, round((end_at - start_at).total_seconds()))
-    discharge_percentages = [
-        float(row["battery_pct"]) for row in discharge if _finite_number(row.get("battery_pct"))
-    ]
-    first_active = next(iter(discharge_percentages), None)
-    baseline = _last_percentage(records[:start_index])
-    if baseline is None and discharge_percentages:
-        baseline = first_active
-    elif first_active is not None and _proves_one_point_plateau(
-        records[:start_index], first_active
-    ):
-        baseline = first_active + 1.0
-    depth = (
-        max(0.0, baseline - min(discharge_percentages))
-        if baseline is not None and discharge_percentages
-        else None
-    )
+    depth = _discharge_depth(records[:start_index], discharge)
     kind = "self_test" if _is_test_kind(physical_kind) else "blackout"
     summary = EpisodeHistoryRecord(
         kind=kind,
@@ -349,6 +346,23 @@ def _summarize_known_episode(
     if "min_at_s" in metrics:
         summary["min_at_s"] = metrics["min_at_s"]
     return summary
+
+
+def _discharge_depth(before: list[dict[str, Any]], discharge: list[dict[str, Any]]) -> float | None:
+    discharge_percentages = [
+        float(row["battery_pct"]) for row in discharge if _finite_number(row.get("battery_pct"))
+    ]
+    first_active = next(iter(discharge_percentages), None)
+    baseline = _last_percentage(before)
+    if baseline is None and discharge_percentages:
+        baseline = first_active
+    elif first_active is not None and _proves_one_point_plateau(before, first_active):
+        baseline = first_active + 1.0
+    return (
+        max(0.0, baseline - min(discharge_percentages))
+        if baseline is not None and discharge_percentages
+        else None
+    )
 
 
 def _response_metrics(
@@ -476,18 +490,6 @@ def _finite_float(value: Any) -> float | None:
 def canonical_timestamp(value: str) -> str:
     """Return the canonical UTC event key, with exactly one-second precision."""
     return utc_second(value)
-
-
-def _ir_update_cutoff(record: Mapping[str, Any]) -> str | None:
-    changes = record.get("changes")
-    if not isinstance(changes, Mapping) or not changes:
-        raise ValueError("model update changes must be a non-empty object")
-    if "physics.ir_compensation.k_volts_per_percent" not in changes:
-        return None
-    evidence_at = record.get("evidence_at")
-    if not isinstance(evidence_at, str):
-        raise ValueError("IR model update evidence timestamp is missing")
-    return canonical_timestamp(evidence_at)
 
 
 def _parse_timestamp(value: str) -> datetime:

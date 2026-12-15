@@ -20,9 +20,15 @@ from src.adapters.minimal_event_file import (
     recover_tail,
 )
 from src.adapters.minimal_event_file import read as _read
+from src.adapters.telemetry_evidence import evidence_row
 from src.application.episode_tracker import EpisodeUpdate
 from src.application.errors import UncertainAppendError
-from src.domain.values import PRE_DISCHARGE_WINDOW_SECONDS, BlackoutKind, confirmed_outage
+from src.domain.values import (
+    PRE_DISCHARGE_WINDOW_SECONDS,
+    BlackoutKind,
+    confirmed_outage,
+    status_flags,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -80,13 +86,15 @@ class TelemetryJsonlWriter:
     def persist_rows(self, update: EpisodeUpdate) -> None:
         if update.rows:
             try:
-                append_many(self._path, update.rows)
+                append_many(self._path, tuple(evidence_row(row) for row in update.rows))
             except UncertainTelemetryAppend as error:
                 raise UncertainAppendError(str(error)) from error
 
     def persist_summary(self, update: EpisodeUpdate) -> None:
         if update.completed is not None:
-            self._history.episode(list(update.completed), physical_kind=update.kind)
+            self._history.episode(
+                [evidence_row(row) for row in update.completed], physical_kind=update.kind
+            )
 
     def _reconcile_closed_episodes(self, records: tuple[TelemetrySample, ...]) -> None:
         """Recover summaries whose raw terminal OL was durable before a restart."""
@@ -182,12 +190,12 @@ def _closed_episodes(
 
 
 def _active_status(status: object) -> bool:
-    flags = str(status).split()
+    flags = status_flags(status)
     return "OB" in flags or "CAL" in flags
 
 
 def _online_status(status: object) -> bool:
-    return "OL" in str(status).split()
+    return "OL" in status_flags(status)
 
 
 def read(path: Path) -> MinimalEvent:

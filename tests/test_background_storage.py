@@ -53,7 +53,7 @@ def test_full_queue_reports_gap_and_drains_in_order(tmp_path, monkeypatch) -> No
         if not entered.is_set():
             entered.set()
             assert release.wait(10)
-        seen.extend(str(row["at"]) for row in update.rows)
+        seen.extend(row.timestamp for row in update.rows)
 
     monkeypatch.setattr(TelemetryJsonlWriter, "persist_rows", persist)
     worker = _repository(tmp_path, on_error=errors, close=close)
@@ -94,7 +94,7 @@ def test_worker_exception_disables_learning_and_retries_in_order(tmp_path, monke
     def persist(_writer, update) -> None:
         if not failed.is_set():
             raise ValueError("storage failed")
-        seen.extend(str(row["at"]) for row in update.rows)
+        seen.extend(row.timestamp for row in update.rows)
         if len(seen) == 2:
             completed.set()
 
@@ -125,7 +125,7 @@ def test_stop_timeout_defers_model_close_until_worker_drains(tmp_path, monkeypat
         if not entered.is_set():
             entered.set()
             assert release.wait(10)
-        seen.extend(str(row["at"]) for row in update.rows)
+        seen.extend(row.timestamp for row in update.rows)
 
     def close() -> None:
         seen.append("close")
@@ -155,7 +155,7 @@ def test_stop_retries_failed_raw_without_running_callback(tmp_path, monkeypatch)
     original = TelemetryJsonlWriter.persist_rows
 
     def persist(writer, update):
-        if update.rows and update.rows[-1]["status"].startswith("OL"):
+        if update.rows and update.rows[-1].raw_status.startswith("OL"):
             calls.append(1)
         if len(calls) == 1:
             failed.set()
