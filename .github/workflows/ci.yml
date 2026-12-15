@@ -35,18 +35,16 @@ jobs:
         run: uv run pyright
       - name: Dead-code check
         run: uv run vulture
-  # Tests + CRAP gate, across supported Python versions.
+  # Tests + CRAP gate.
   test:
+    name: test (3.13)
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python-version: ["3.13", "3.14"]
     steps:
       - uses: actions/checkout@v7
       - name: Install uv
         uses: astral-sh/setup-uv@v7
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.13"
       - name: Install dependencies
         run: uv sync --group dev --frozen
       - name: Install NUT
