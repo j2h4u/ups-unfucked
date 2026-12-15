@@ -5,11 +5,13 @@ from pathlib import Path
 import pytest
 
 from scripts import model_eval
-from src.adapters.minimal_event_file import encode, sample
+from src.adapters.minimal_event_file import TelemetrySample, encode
 from src.adapters.model_state_schema import canonical_json, fresh_target_state
 from src.battery_math.lut import LutPoint
 from src.battery_math.peukert import PeukertParameters, runtime_minutes
+from src.domain.model_feedback import IRObservation
 from src.domain.values import FrozenModelSnapshot
+from tests.telemetry_sample import sample
 
 
 def test_project_uses_load_compensated_voltage_and_peukert() -> None:
@@ -84,7 +86,11 @@ def test_causal_forecast_does_not_use_future_load() -> None:
 def test_causal_uses_first_minute_load_even_when_origin_load_changes() -> None:
     snapshot = _snapshot()
     pair = _load_pair((10.0, 30.0, 80.0, 70.0, 90.0))
-    intermediate = {**pair.samples[0], "at": "2026-01-01T00:00:10Z", "load_pct": 20.0}
+    intermediate: TelemetrySample = {
+        **pair.samples[0],
+        "at": "2026-01-01T00:00:10Z",
+        "load_pct": 20.0,
+    }
     pair = model_eval.Pair(
         pair.start,
         pair.end,
@@ -203,3 +209,44 @@ def test_same_timestamp_on_last_battery_sample_and_restore(tmp_path: Path) -> No
     rows[-1]["at"] = rows[-2]["at"]
     path.write_bytes(b"".join(encode(row) for row in rows))
     assert "Eligible closed blackouts: 1" in model_eval.evaluate(tmp_path)
+
+
+def test_pooled_uses_short_closed_events_and_only_past_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_state(
+        tmp_path,
+        [
+            ("2026-01-01", [(0, 12.8), (10, 12.7)], True),
+            ("2026-01-02", _points(), True),
+            ("2026-01-03", _points(), True),
+        ],
+    )
+    seen: list[tuple[str, ...]] = []
+
+    def extract(rows: list[model_eval.LearningEvidence]) -> IRObservation:
+        assert rows[-1].status == "OL"
+        at = str(rows[0].time)
+        return IRObservation(at, 0.02, at, 0.001, "test")
+
+    def pooled(rows: list[IRObservation]) -> float | None:
+        seen.append(tuple(row.event_at for row in rows))
+        return 0.02 if rows else None
+
+    monkeypatch.setattr(model_eval, "extract_ir_observation", extract)
+    monkeypatch.setattr(model_eval, "pooled_ir_estimate", pooled)
+    report = model_eval.evaluate(tmp_path)
+    assert "3 episodes with evidence" in report
+    assert "Pooled held-out events: 2; constant" in report
+    assert "Pooled held-out events: 2; replay" in report
+    assert [len(rows) for rows in seen] == [3, 1, 2]
+
+
+def test_pooled_skips_unsupported_coefficients(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_state(tmp_path, [("2026-01-01", _points(), True)])
+    monkeypatch.setattr(model_eval, "pooled_ir_estimate", lambda _: 0.1)
+    report = model_eval.evaluate(tmp_path)
+    assert "unsupported k" in report
+    assert "Pooled held-out events: 0; constant" in report

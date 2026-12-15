@@ -57,44 +57,6 @@ class MinimalEvent:
     records: tuple[TelemetrySample, ...]
 
 
-def sample(at: str, battery_v: float | None, *fields: Any, **named: Any) -> TelemetrySample:
-    """Build the fixed eight-field ordinary sample record.
-
-    Every encoded record has the new exact schema, including null values for
-    metrics unavailable from a particular NUT driver.  The compact variadic
-    boundary keeps the public helper below the repository's argument-count
-    limit while accepting the natural six positional metrics or keywords.
-    """
-    if fields and named:
-        raise TypeError("sample metrics must be positional or keyword arguments")
-    if fields:
-        if len(fields) != 6:
-            raise TypeError("sample requires six metrics after battery_v")
-        battery_pct, runtime_s, load_pct, input_v, output_v, status = fields
-    else:
-        expected = {"battery_pct", "runtime_s", "load_pct", "input_v", "output_v", "status"}
-        if set(named) != expected:
-            raise TypeError("sample keyword metrics are incomplete")
-        battery_pct = named["battery_pct"]
-        runtime_s = named["runtime_s"]
-        load_pct = named["load_pct"]
-        input_v = named["input_v"]
-        output_v = named["output_v"]
-        status = named["status"]
-    value = TelemetrySample(
-        at=_utc_text(at),
-        battery_v=battery_v,
-        battery_pct=battery_pct,
-        runtime_s=runtime_s,
-        load_pct=load_pct,
-        input_v=input_v,
-        output_v=output_v,
-        status=status,
-    )
-    _validate_sample(value)
-    return value
-
-
 def encode(record: Mapping[str, Any]) -> bytes:
     _validate_sample(record)
     return (
@@ -234,12 +196,6 @@ def _validate_timestamp(value: Any) -> None:
         raise EventValidationError("timestamp is not ISO-8601") from exc
     if moment.tzinfo != timezone.utc:
         raise EventValidationError("timestamp must be UTC")
-
-
-def _utc_text(value: str) -> str:
-    _validate_timestamp(value)
-    moment = datetime.fromisoformat(value[:-1] + "+00:00").astimezone(timezone.utc)
-    return moment.isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
 def _write_all(fd: int, data: bytes) -> None:

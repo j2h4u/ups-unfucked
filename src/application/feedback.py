@@ -54,7 +54,7 @@ def plan_ir_feedback(
         return "ambiguous_attempt"
     if (
         not provenance_confirmed
-        and kind != "blackout"
+        and kind not in {"blackout", "ir_observation"}
         and not any(confirmed_outage(row.raw_status, row.input_voltage_v) for row in episode)
     ):
         return "unresolved_provenance"

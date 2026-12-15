@@ -11,7 +11,7 @@ import pytest
 
 import src.monitor as monitor
 import src.runtime_repository as runtime_repository
-from src.adapters.minimal_event_file import append, read, sample
+from src.adapters.minimal_event_file import append, read
 from src.adapters.model_owner import ModelOwner
 from src.adapters.model_state_schema import TargetModelStateError
 from src.application.episode_tracker import EpisodeTracker, _sample
@@ -20,6 +20,7 @@ from src.domain.values import BlackoutKind
 from src.monitor_config import Config
 from src.virtual_ups_exporter import PollPublicationContext, VirtualUpsExporter
 from tests.repository_wait import wait_idle
+from tests.telemetry_sample import sample
 from tests.test_runtime_cutover import _observation as _runtime_observation
 from tests.test_runtime_cutover import _Telemetry
 from tests.test_safety_freshness import _observation, _snapshot

@@ -10,6 +10,7 @@ from src.domain.model_feedback import (
     IRObservation,
     ModelFeedbackProposal,
     extract_ir_observation,
+    pooled_ir_estimate,
     propose_ir_cohort_feedback,
 )
 from src.domain.values import FrozenModelSnapshot
@@ -106,7 +107,7 @@ def test_two_conflicting_observations_produce_no_proposal() -> None:
     assert propose_ir_cohort_feedback(observations, None, _snapshot()) is None
 
 
-def test_three_consistent_observations_use_median_and_bound_decrement() -> None:
+def test_three_consistent_observations_are_pooled_and_bound_decrement() -> None:
     observations = (
         _observation("2026-08-22T00:00:00Z", 0.010),
         _observation("2026-08-23T00:00:00Z", 0.011),
@@ -127,7 +128,7 @@ def test_replayed_event_does_not_count_twice() -> None:
     assert propose_ir_cohort_feedback(saved, None, _snapshot()) is None
 
 
-def test_old_conflict_does_not_block_three_new_consistent_events() -> None:
+def test_old_conflict_contributes_to_pooled_cohort() -> None:
     observations = (
         _observation("2026-08-22T00:00:00Z", 0.018),
         _observation("2026-08-23T00:00:00Z", 0.010),
@@ -136,9 +137,7 @@ def test_old_conflict_does_not_block_three_new_consistent_events() -> None:
     )
     assert propose_ir_cohort_feedback(observations[:3], None, _snapshot()) is None
     proposal = propose_ir_cohort_feedback(observations, None, _snapshot())
-    assert proposal is not None
-    assert proposal.to_value == pytest.approx(0.018)
-    assert proposal.evidence_at == observations[-1].evidence_at
+    assert proposal is None
     assert (
         propose_ir_cohort_feedback((*observations[1:], observations[0]), None, _snapshot())
         == proposal
@@ -153,7 +152,7 @@ def test_new_conflict_blocks_cohort_even_if_older_events_agree() -> None:
     assert propose_ir_cohort_feedback(observations, None, _snapshot()) is None
 
 
-def test_quantization_uncertainty_above_conservative_bound_is_rejected() -> None:
+def test_pooled_quantization_uncertainty_controls_proposal() -> None:
     observations = (
         _observation("2026-08-22T00:00:00Z", 0.010),
         _observation("2026-08-23T00:00:00Z", 0.010),
@@ -164,19 +163,25 @@ def test_quantization_uncertainty_above_conservative_bound_is_rejected() -> None
         for item in observations
     )
 
+    assert propose_ir_cohort_feedback(uncertain[:2], uncertain[2], _snapshot()) is not None
+    uncertain = tuple(
+        IRObservation(item.event_at, item.estimate, item.evidence_at, 0.01, item.reason)
+        for item in observations
+    )
     assert propose_ir_cohort_feedback(uncertain[:2], uncertain[2], _snapshot()) is None
 
 
-def test_plateau_extraction_is_equivalent_at_one_and_eleven_seconds() -> None:
+def test_extraction_includes_adjacent_voltage_change_at_each_cadence() -> None:
     one_second = extract_ir_observation(_rows(cadence_s=1.0))
     eleven_seconds = extract_ir_observation(_rows(cadence_s=11.0))
 
     assert one_second is not None
     assert eleven_seconds is not None
-    assert one_second.estimate == pytest.approx(eleven_seconds.estimate)
+    assert one_second.estimate == pytest.approx(0.401 / 20)
+    assert eleven_seconds.estimate == pytest.approx(0.411 / 20)
 
 
-def test_gap_anywhere_in_event_rejects_merged_episodes() -> None:
+def test_gap_does_not_create_an_artificial_load_step() -> None:
     rows = _rows()
     for row in rows[32:]:
         moment = datetime.fromisoformat(str(row["at"]).replace("Z", "+00:00"))
@@ -184,7 +189,66 @@ def test_gap_anywhere_in_event_rejects_merged_episodes() -> None:
     assert extract_ir_observation(rows) is None
 
 
-def test_quantized_noise_does_not_become_an_observation() -> None:
+def test_small_voltage_change_is_retained_as_evidence() -> None:
     rows = _rows(delta_voltage=-0.1)
 
+    observation = extract_ir_observation(rows)
+    assert observation is not None
+    assert observation.estimate == pytest.approx(0.101 / 20)
+
+
+def test_pooled_estimate_weights_every_event_by_inverse_resolution_squared() -> None:
+    first = _observation("2026-08-22T00:00:00Z", 0.01)
+    second = IRObservation("2026-08-23T00:00:00Z", 0.02, first.evidence_at, 0.005, "test")
+    estimate = pooled_ir_estimate((first, second))
+    assert estimate is not None
+    assert estimate == pytest.approx(0.012)
+
+
+@pytest.mark.parametrize("voltage_change", [0.0, 0.1, -0.1])
+def test_zero_and_opposite_voltage_responses_are_retained(voltage_change: float) -> None:
+    observation = extract_ir_observation(_rows(delta_voltage=voltage_change))
+    assert observation is not None
+    assert observation.estimate == pytest.approx((0.001 - voltage_change) / 20)
+
+
+def test_all_adjacent_changes_contribute_including_negative_response() -> None:
+    rows = _rows(delta_voltage=-0.2, delta_load=10)
+    for row in rows[33:-1]:
+        row["load_pct"] = 40.0
+        row["battery_v"] = float(row["battery_v"]) + 0.1
+    observation = extract_ir_observation(rows)
+    assert observation is not None
+    assert observation.estimate == pytest.approx((10 * 0.201 + 10 * -0.099) / 200)
+    assert observation.uncertainty == pytest.approx(0.05 / (200**0.5))
+
+
+def test_low_battery_flag_does_not_discard_valid_ob_readings() -> None:
+    rows = _rows(delta_voltage=-0.1, delta_load=10)
+    for row in rows[1:-1]:
+        row["status"] = "OB DISCHRG LB"
+    observation = extract_ir_observation(rows)
+    assert observation is not None
+    assert observation.estimate == pytest.approx(0.101 / 10)
+
+
+def test_calibration_after_outage_does_not_discard_outage_evidence() -> None:
+    rows = _rows(delta_voltage=-0.1, delta_load=10)
+    for row in rows[34:-1]:
+        row.update(status="CAL DISCHRG", battery_v=10.0, load_pct=90.0)
+    observation = extract_ir_observation(rows)
+    assert observation is not None
+    assert observation.estimate == pytest.approx(0.101 / 10)
+    assert observation.uncertainty == pytest.approx(0.05 / 10)
+
+
+def test_calibration_between_ob_samples_does_not_bridge_gap() -> None:
+    rows = _rows(delta_voltage=-0.1, delta_load=10)
+    rows[32]["status"] = "CAL DISCHRG"
+    assert extract_ir_observation(rows) is None
+
+
+def test_unknown_status_does_not_bridge_ob_samples() -> None:
+    rows = _rows(delta_voltage=-0.1, delta_load=10)
+    rows[32]["status"] = "UNKNOWN"
     assert extract_ir_observation(rows) is None

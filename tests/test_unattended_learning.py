@@ -16,7 +16,7 @@ from tests.test_runtime_cutover import _Model
 
 
 def _episode(day: int, delta_voltage: float) -> tuple[dict[str, object], ...]:
-    rows = _rows(delta_voltage=delta_voltage)
+    rows = _rows(delta_voltage=delta_voltage, delta_load=10.0)
     for row in rows:
         moment = datetime.fromisoformat(str(row["at"]).replace("Z", "+00:00"))
         row["at"] = (moment + timedelta(days=day)).isoformat().replace("+00:00", "Z")
@@ -24,11 +24,11 @@ def _episode(day: int, delta_voltage: float) -> tuple[dict[str, object], ...]:
 
 
 def test_learning_survives_restart_and_uses_evidence_once(tmp_path) -> None:
-    episodes = tuple(_episode(day, delta) for day, delta in enumerate((-0.36, -0.24, -0.24, -0.24)))
+    episodes = tuple(_episode(day, -0.12) for day in range(4))
     model = _Model()
     writer = TelemetryJsonlWriter(tmp_path)
     feedback = RuntimeFeedback(writer, model, writer.restore_records())
-    for episode in episodes[:3]:
+    for episode in episodes[:2]:
         feedback.completed(
             tuple(evidence_from_row(row) for row in episode), BlackoutKind.BLACKOUT_REAL
         )
@@ -51,11 +51,11 @@ def test_learning_survives_restart_and_uses_evidence_once(tmp_path) -> None:
     assert sum(row["kind"] == "ir_observation" for row in rows) == 4
     updates = [row for row in rows if row["kind"] == "model_update"]
     assert len(updates) == 1
-    assert updates[0]["event_at"] == "2026-08-25T00:00:00Z"
+    assert updates[0]["event_at"] == "2026-08-24T00:00:00Z"
 
 
 def test_replay_does_not_apply_future_evidence_to_old_event(tmp_path) -> None:
-    episodes = tuple(_episode(day, -0.24) for day in range(3))
+    episodes = tuple(_episode(day, -0.12) for day in range(3))
     writer = TelemetryJsonlWriter(tmp_path)
     for episode in episodes:
         observation = extract_ir_observation(
@@ -86,7 +86,7 @@ def test_raw_journal_replays_after_crash_with_real_model_owner(tmp_path) -> None
     tracker = EpisodeTracker()
     feedback = RuntimeFeedback(writer, owner, writer.restore_records())
     feedback.replay()
-    episodes = tuple(_episode(day, delta) for day, delta in enumerate((-0.36, -0.24, -0.24, -0.24)))
+    episodes = tuple(_episode(day, -0.12) for day in range(4))
     for index, episode in enumerate(episodes):
         for row in episode:
             status = str(row["status"])
@@ -108,10 +108,10 @@ def test_raw_journal_replays_after_crash_with_real_model_owner(tmp_path) -> None
             writer.persist_summary(update)
         completed = update.completed
         assert completed is not None
-        if index < 3:
+        if index < 2:
             feedback.completed(completed, BlackoutKind.BLACKOUT_REAL)
     assert owner.current_snapshot().ir_k_v_per_pp == 0.015
-    assert len(writer.ir_observations()) == 3
+    assert len(writer.ir_observations()) == 2
     raw_before = (tmp_path / "telemetry.jsonl").read_bytes()
     owner.close()
 

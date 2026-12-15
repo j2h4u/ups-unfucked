@@ -14,6 +14,7 @@ from src.application.episode_tracker import EpisodePhase, EpisodeTracker
 from src.application.feedback import closed_episodes, learning_evidence
 from src.domain.model_feedback import extract_ir_observation
 from src.domain.values import BlackoutKind, PhysicalObservation
+from tests.telemetry_sample import sample
 
 
 def _observation(
@@ -90,7 +91,7 @@ class _Writer:
 
 def _sample(observation: PhysicalObservation) -> dict[str, object]:
     return dict(
-        minimal_event_file.sample(
+        sample(
             observation.wall_time_utc.isoformat().replace("+00:00", "Z"),
             observation.battery_voltage_v,
             observation.battery_pct,

@@ -21,16 +21,19 @@ compact and honest.
   read-only and scores voltage five minutes ahead, once per eligible outage after its first minute.
   Compare holding the initial load fixed with extrapolating the first minute’s time-weighted
   Peukert drain and mean load. A separate replay uses actual loads over each interval and at the
-  endpoint; it is not a forecast. Each mode compares the saved `k` with one fitted only on earlier
-  outages. No runtime minutes are scored and no settings are changed.
+  endpoint; it is not a forecast. IR evidence is pooled first-difference OLS across natural
+  outages, including short outages; each later outage is scored using fits from earlier outages
+  only. Its `0.05 / sqrt(sum(delta load²))` uncertainty is a voltage-resolution proxy, not a
+  confidence interval. No runtime minutes are scored and no settings are changed.
 - Runtime JSON contracts are typed and documented beside their codecs in
   `minimal_event_file.py`, `battery_history.py`, and `model_state_schema.py`; decoding validates
   untrusted file contents before the daemon uses them.
-- An eligible closed natural blackout may produce one compact, durable load-step IR observation.
-  Three consistent observations can produce one bounded automatic IR update; every observation and
-  applied change, its size, source event, and reason are appended to `history.jsonl`. The supported
-  IR compensation range is 0.005–0.040 V/percentage point; model files outside it are rejected on
-  load, not recalibrated live.
+- An eligible closed natural blackout may contribute pooled, durable first-difference IR evidence;
+  no minimum load-step threshold applies. Runtime updates use independent pooled evidence collected
+  only since the last update, require leave-one-out stability, and apply bounded downward-only
+  corrections. Every observation and applied change, its size, source event, and reason are appended
+  to `history.jsonl`. The supported IR compensation range is 0.005–0.040 V/percentage point; model
+  files outside it are rejected on load, not recalibrated live.
 - After a 14-day quiet period, once the UPS is fully charged and online, the daemon records a
   durable self-test attempt before sending the NUT command. Failed or uncertain attempts also
   count toward the cooldown; an attempt is not proof that discharge occurred. Captured samples are

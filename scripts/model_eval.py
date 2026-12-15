@@ -17,7 +17,13 @@ from src.adapters.model_owner import ModelOwner
 from src.adapters.model_state_schema import DEFAULT_IR_K_V_PER_PP, TargetModelStateError
 from src.battery_math.lut import soc_from_voltage
 from src.battery_math.peukert import PeukertParameters, runtime_minutes
-from src.domain.values import FrozenModelSnapshot, status_flags
+from src.domain.model_feedback import (
+    IRObservation,
+    LearningEvidence,
+    extract_ir_observation,
+    pooled_ir_estimate,
+)
+from src.domain.values import MAX_IR_K, MIN_IR_K, FrozenModelSnapshot, status_flags
 from src.monitor_config import STATE_DIR
 
 GRID = (0.005, 0.010, 0.015, 0.020, 0.025, 0.030, 0.035, 0.040)
@@ -58,14 +64,14 @@ def _history(path: Path) -> dict[str, str]:
 
 
 def _valid(row: TelemetrySample) -> bool:
-    voltage, load = row["battery_v"], row["load_pct"]
+    battery_v, load_pct = row["battery_v"], row["load_pct"]
     return (
-        voltage is not None
-        and math.isfinite(voltage)
-        and voltage > 0
-        and load is not None
-        and math.isfinite(load)
-        and 0 < load <= 100
+        battery_v is not None
+        and math.isfinite(battery_v)
+        and battery_v > 0
+        and load_pct is not None
+        and math.isfinite(load_pct)
+        and 0 < load_pct <= 100
     )
 
 
@@ -92,8 +98,9 @@ def _pair(rows: list[TelemetrySample]) -> Pair | None:
 
 def _pairs(
     records: tuple[TelemetrySample, ...], kinds: dict[str, str]
-) -> tuple[list[Pair], Counter[str]]:
+) -> tuple[list[Pair], Counter[str], list[tuple[datetime, IRObservation]]]:
     pairs: list[Pair] = []
+    observations: list[tuple[datetime, IRObservation]] = []
     counts: Counter[str] = Counter()
     active: list[TelemetrySample] = []
     previous: datetime | None = None
@@ -115,14 +122,31 @@ def _pairs(
                 key = canonical_timestamp(active[0]["at"])
                 if kinds.get(key) != "blackout":
                     counts["not classified blackout"] += 1
-                elif (pair := _pair([*active, row])) is None:
-                    counts["insufficient contiguous data"] += 1
                 else:
-                    pairs.append(pair)
+                    _collect_episode([*active, row], pairs, counts, observations)
             active = []
     if active:
         counts["not closed online"] += 1
-    return pairs, counts
+    return pairs, counts, observations
+
+
+def _collect_episode(
+    episode: list[TelemetrySample],
+    pairs: list[Pair],
+    counts: Counter[str],
+    observations: list[tuple[datetime, IRObservation]],
+) -> None:
+    evidence = [
+        LearningEvidence(r["at"], r["battery_v"], r["load_pct"], r["status"]) for r in episode
+    ]
+    observation = extract_ir_observation(evidence)
+    if observation is not None:
+        observations.append((_time(episode[-1]), observation))
+    pair = _pair(episode)
+    if pair is None:
+        counts["insufficient contiguous data"] += 1
+    else:
+        pairs.append(pair)
 
 
 def project(
@@ -195,9 +219,43 @@ def _errors(pair: Pair, snapshot: FrozenModelSnapshot, k: float, mode: str = "co
     return abs(projection - target)
 
 
+def _pooled_report(
+    pairs: list[Pair],
+    observations: list[tuple[datetime, IRObservation]],
+    snapshot: FrozenModelSnapshot,
+) -> list[str]:
+    pooled = pooled_ir_estimate([observation for _, observation in observations])
+    value = f"{pooled:.6f}" if pooled is not None else "unavailable"
+    lines = [f"Pooled regression: {len(observations)} episodes with evidence; full-data k={value}."]
+    scores: dict[str, list[tuple[float, float]]] = {mode: [] for mode in ("constant", "replay")}
+    for pair in pairs:
+        past = [observation for end, observation in observations if end < pair.start]
+        past_k = pooled_ir_estimate(past)
+        if past_k is None or not MIN_IR_K <= past_k <= MAX_IR_K:
+            lines.append(
+                f"Pooled held-out skipped for {pair.start.isoformat()}: insufficient evidence or unsupported k"
+            )
+            continue
+        for mode in scores:
+            scores[mode].append(
+                (
+                    _errors(pair, snapshot, snapshot.ir_k_v_per_pp, mode),
+                    _errors(pair, snapshot, past_k, mode),
+                )
+            )
+    for mode, values in scores.items():
+        if values:
+            lines.append(
+                f"Pooled held-out events: {len(values)}; {mode} MAE V saved={mean(row[0] for row in values):.3f} pooled={mean(row[1] for row in values):.3f}"
+            )
+        else:
+            lines.append(f"Pooled held-out events: 0; {mode} comparison unavailable")
+    return lines
+
+
 def evaluate(state_dir: Path) -> str:
     snapshot = ModelOwner(state_dir / "model.json").current_snapshot()
-    pairs, counts = _pairs(
+    pairs, counts, observations = _pairs(
         read(state_dir / "telemetry.jsonl").records, _history(state_dir / "history.jsonl")
     )
     lines = [
@@ -252,6 +310,7 @@ def evaluate(state_dir: Path) -> str:
         lines.append(
             "Insufficient data: at least two eligible events are needed for held-out evaluation."
         )
+    lines.extend(_pooled_report(pairs, observations, snapshot))
     lines.append(
         "Limitations: causal forecast assumes the first-minute load distribution continues; "
         "replay uses future measured load and is not a forecast. "

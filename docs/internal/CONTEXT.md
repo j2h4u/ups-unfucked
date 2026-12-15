@@ -75,6 +75,13 @@ that range are rejected on load rather than recalibrated live. None of these der
 proof of capacity, SoH, temperature, or battery current. Raw telemetry loss is irrecoverable
 evidence loss; never reconstruct it from summaries or fill missing values by guess.
 
+IR evidence is pooled first-difference OLS across eligible natural outages, including short
+outages; there is no minimum load-step threshold. `model-eval` uses fits from earlier outages only
+when scoring each later outage. Its `0.05 / sqrt(sum(delta load²))` uncertainty is a
+voltage-resolution proxy, not a confidence interval. Runtime feedback pools independent evidence
+collected only since the previous update, requires leave-one-out stability, and applies bounded
+downward-only corrections.
+
 Virtual low-battery has distinct causes: the configured shutdown threshold is model-derived, while
 the two-minute hard floor is a safety bound. On polling loss, known-full online or credible battery
 readings use the last modeled runtime: wait one quarter of runtime above the configured shutdown

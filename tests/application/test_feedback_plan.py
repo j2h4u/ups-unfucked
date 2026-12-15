@@ -60,3 +60,21 @@ def test_replay_and_self_test_attribution() -> None:
     )
     plan = _plan(episode, kinds={event: "ir_observation"})
     assert plan is not None and plan.observation is None and plan.proposal is None
+
+
+def test_replay_recorded_observation_without_mains_proof() -> None:
+    event = "2026-08-22T00:00:00Z"
+    episode = [{key: value for key, value in row.items() if key != "input_v"} for row in _rows()]
+    observations = tuple(vars_for_observation(day) for day in (20, 21, 22))
+
+    assert _plan(episode) == "unresolved_provenance"
+    plan = _plan(episode, kinds={event: "ir_observation"}, observations=observations)
+    assert plan is not None and plan.observation is None and plan.proposal is not None
+    assert plan.proposal.to_value == pytest.approx(0.018)
+    assert _plan(episode, kinds={event: "self_test"}, observations=observations) is None
+    assert (
+        _plan(
+            episode, kinds={event: "ir_observation"}, attempts=(event,), observations=observations
+        )
+        == "ambiguous_attempt"
+    )
