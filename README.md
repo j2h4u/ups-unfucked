@@ -17,6 +17,12 @@ compact and honest.
   recorded blackouts and unclassified discharges without requiring an operator to scan raw samples;
   it does not infer outage origin. History is derived from the raw telemetry and is not the evidence
   source.
+- For an offline experiment, run `just model-eval` or `just model-eval /path/to/state`. It is
+  read-only and compares one eligible sample per confirmed completed natural outage, from about
+  the first minute through the sixth minute of discharge. Compare unchanged voltage, the current
+  physics projection at constant load, and a `k` value selected only on earlier outages; evaluate
+  voltage error, not minutes of runtime. This experiment does not calibrate the model or change
+  daemon behavior.
 - Runtime JSON contracts are typed and documented beside their codecs in
   `minimal_event_file.py`, `battery_history.py`, and `model_state_schema.py`; decoding validates
   untrusted file contents before the daemon uses them.

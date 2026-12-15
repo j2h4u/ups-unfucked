@@ -1,0 +1,241 @@
+"""Evaluate five-minute voltage projections on recorded, closed blackouts."""
+
+import argparse
+import json
+import math
+import sys
+from collections import Counter
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from statistics import mean
+
+from src.adapters.battery_history import canonical_timestamp
+from src.adapters.jsonl_errors import EventStoreError
+from src.adapters.minimal_event_file import TelemetrySample, read
+from src.adapters.model_owner import ModelOwner
+from src.adapters.model_state_schema import DEFAULT_IR_K_V_PER_PP, TargetModelStateError
+from src.battery_math.lut import soc_from_voltage
+from src.battery_math.peukert import PeukertParameters, runtime_minutes
+from src.domain.values import FrozenModelSnapshot, status_flags
+from src.monitor_config import STATE_DIR
+
+GRID = (0.005, 0.010, 0.015, 0.020, 0.025, 0.030, 0.035, 0.040)
+
+
+@dataclass(frozen=True)
+class Pair:
+    start: datetime
+    end: datetime
+    origin: TelemetrySample
+    target: TelemetrySample
+
+
+def _time(row: TelemetrySample) -> datetime:
+    return datetime.fromisoformat(row["at"].replace("Z", "+00:00"))
+
+
+def _history(path: Path) -> dict[str, str]:
+    content = path.read_text()
+    if content and not content.endswith("\n"):
+        raise ValueError("history has a torn tail")
+    kinds: dict[str, str] = {}
+    for line in content.splitlines():
+        record = json.loads(line)
+        if not isinstance(record, dict):
+            raise ValueError("history record is not an object")
+        if record.get("kind") in {"blackout", "self_test"}:
+            at = record.get("at")
+            if not isinstance(at, str):
+                raise ValueError("invalid history timestamp")
+            key = canonical_timestamp(at)
+            kind = str(record["kind"])
+            if key in kinds:
+                raise ValueError("duplicate or conflicting episode classification")
+            kinds[key] = kind
+    return kinds
+
+
+def _valid(row: TelemetrySample) -> bool:
+    voltage, load = row["battery_v"], row["load_pct"]
+    return (
+        voltage is not None
+        and math.isfinite(voltage)
+        and voltage > 0
+        and load is not None
+        and math.isfinite(load)
+        and 0 < load <= 100
+    )
+
+
+def _pair(rows: list[TelemetrySample]) -> Pair | None:
+    start = _time(rows[0])
+    prefix: list[TelemetrySample] = []
+    for row in rows:
+        flags = status_flags(row["status"])
+        if "OB" not in flags or "CAL" in flags or not _valid(row):
+            break
+        if prefix and (_time(row) - _time(prefix[-1])).total_seconds() > 15:
+            break
+        prefix.append(row)
+    origin = next((row for row in prefix if (_time(row) - start).total_seconds() >= 60), None)
+    if origin is None or (_time(origin) - start).total_seconds() > 71:
+        return None
+    target = next(
+        (row for row in prefix if (_time(row) - _time(origin)).total_seconds() >= 300), None
+    )
+    if target is None or (_time(target) - _time(origin)).total_seconds() > 311:
+        return None
+    return Pair(start, _time(rows[-1]), origin, target)
+
+
+def _pairs(
+    records: tuple[TelemetrySample, ...], kinds: dict[str, str]
+) -> tuple[list[Pair], Counter[str]]:
+    pairs: list[Pair] = []
+    counts: Counter[str] = Counter()
+    active: list[TelemetrySample] = []
+    previous: datetime | None = None
+    for row in records:
+        at = _time(row)
+        if previous is not None and at < previous:
+            raise ValueError("telemetry chronology goes backwards")
+        duplicate = previous is not None and at == previous
+        previous = at
+        flags = status_flags(row["status"])
+        if "OB" in flags or "CAL" in flags:
+            if duplicate and active:
+                raise ValueError("duplicate timestamp inside an episode")
+            active.append(row)
+        elif active:
+            if "OL" not in flags:
+                counts["not closed online"] += 1
+            else:
+                key = canonical_timestamp(active[0]["at"])
+                if kinds.get(key) != "blackout":
+                    counts["not classified blackout"] += 1
+                elif (pair := _pair([*active, row])) is None:
+                    counts["insufficient contiguous data"] += 1
+                else:
+                    pairs.append(pair)
+            active = []
+    if active:
+        counts["not closed online"] += 1
+    return pairs, counts
+
+
+def project(
+    voltage: float,
+    load: float,
+    k: float,
+    snapshot: FrozenModelSnapshot,
+    elapsed_seconds: float = 300,
+) -> float:
+    correction = k * (load - snapshot.ir_reference_load_percent)
+    soc = soc_from_voltage(voltage + correction, snapshot.lut)
+    parameters = PeukertParameters(
+        snapshot.rated_capacity_ah,
+        snapshot.peukert_exponent,
+        snapshot.nominal_voltage_v,
+        snapshot.nominal_power_watts,
+    )
+    full_minutes = runtime_minutes(1.0, load, parameters)
+    future = max(0.0, soc - elapsed_seconds / 60.0 / full_minutes)
+    for upper, lower in zip(snapshot.lut, snapshot.lut[1:], strict=False):
+        if upper.soc >= future >= lower.soc:
+            fraction = (future - lower.soc) / (upper.soc - lower.soc)
+            return lower.voltage_v + fraction * (upper.voltage_v - lower.voltage_v) - correction
+    return (
+        snapshot.lut[0].voltage_v if future > snapshot.lut[0].soc else snapshot.lut[-1].voltage_v
+    ) - correction
+
+
+def _errors(pair: Pair, snapshot: FrozenModelSnapshot, k: float) -> float:
+    voltage, load, target = (
+        pair.origin["battery_v"],
+        pair.origin["load_pct"],
+        pair.target["battery_v"],
+    )
+    assert voltage is not None and load is not None and target is not None
+    elapsed = (_time(pair.target) - _time(pair.origin)).total_seconds()
+    return abs(project(voltage, load, k, snapshot, elapsed) - target)
+
+
+def evaluate(state_dir: Path) -> str:
+    snapshot = ModelOwner(state_dir / "model.json").current_snapshot()
+    pairs, counts = _pairs(
+        read(state_dir / "telemetry.jsonl").records, _history(state_dir / "history.jsonl")
+    )
+    lines = [
+        "Five-minute voltage projection, not a historic daemon prediction.",
+        f"Saved k: {snapshot.ir_k_v_per_pp:.3f} V per load percentage point.",
+        f"Eligible closed blackouts: {len(pairs)}; exclusions: {dict(counts)}",
+    ]
+    scores: list[tuple[float, float, float]] = []
+    for index, pair in enumerate(pairs):
+        origin, target = pair.origin["battery_v"], pair.target["battery_v"]
+        assert origin is not None and target is not None
+        elapsed = (_time(pair.target) - _time(pair.origin)).total_seconds()
+        context = (
+            f"{pair.start.isoformat()}: elapsed={elapsed:.0f}s voltage={origin:.2f}->{target:.2f}V "
+            f"load={pair.origin['load_pct']}% target_load={pair.target['load_pct']}%"
+        )
+        if not index:
+            lines.append(
+                f"{context} training only "
+                f"absolute error V persistence={abs(origin - target):.3f} "
+                f"saved={_errors(pair, snapshot, snapshot.ir_k_v_per_pp):.3f}"
+            )
+            continue
+        training = [earlier for earlier in pairs[:index] if earlier.end < pair.start]
+        if len(training) != index:
+            raise ValueError("overlapping episodes would leak future evidence")
+        best = min(
+            GRID,
+            key=lambda k: (
+                round(mean(_errors(p, snapshot, k) for p in training), 10),
+                abs(k - DEFAULT_IR_K_V_PER_PP),
+                k,
+            ),
+        )
+        score = (
+            abs(origin - target),
+            _errors(pair, snapshot, snapshot.ir_k_v_per_pp),
+            _errors(pair, snapshot, best),
+        )
+        scores.append(score)
+        lines.append(
+            f"{context} k={best:.3f} "
+            f"absolute error V persistence={score[0]:.3f} saved={score[1]:.3f} fitted={score[2]:.3f}"
+        )
+    if scores:
+        averages = [mean(row[i] for row in scores) for i in range(3)]
+        lines.append(
+            f"Common held-out events: {len(scores)}; MAE V persistence={averages[0]:.3f} "
+            f"saved={averages[1]:.3f} fitted={averages[2]:.3f}"
+        )
+    else:
+        lines.append(
+            "Insufficient data: at least two eligible events are needed for held-out evaluation."
+        )
+    lines.append(
+        "Limitations: constant origin load, current model snapshot applied retrospectively; "
+        "no capacity inference or automatic changes. Voltage readings are quantized; "
+        "grid differences below 0.1 V do not identify k."
+    )
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("state_dir", nargs="?", type=Path, default=STATE_DIR)
+    args = parser.parse_args(argv)
+    try:
+        print(evaluate(args.state_dir))
+    except (OSError, ValueError, EventStoreError, TargetModelStateError) as error:
+        print(f"model-eval: {error}", file=sys.stderr)
+        raise SystemExit(2) from error
+
+
+if __name__ == "__main__":
+    main()
