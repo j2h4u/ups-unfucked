@@ -389,10 +389,13 @@ test "$(stat -c %a "$SERVICE_DST")" = 640
 
 def _runtime_state_test_command(tmp_path: Path, *, fail_unit: str = "") -> str:
     event_log = tmp_path / "runtime-events.log"
+    upsmon = tmp_path / "saved-upsmon.conf"
+    upsmon.write_text("MONITOR cyberpower@localhost 1 x y primary\n")
     return f"""
 set -euo pipefail
 DRY_RUN=no
 UPS_VIRTUAL_NAME=cyberpower-virtual
+UPSMON_CONF={shlex.quote(str(upsmon))}
 EVENT_LOG={shlex.quote(str(event_log))}
 FAIL_UNIT={shlex.quote(fail_unit)}
 ACTIVE_NUT_SERVER=yes
@@ -402,6 +405,7 @@ ACTIVE_DRIVER=yes
 ENABLED_STATE=enabled
 log_error() {{ echo "$*" >&2; }}
 timeout() {{ shift; "$@"; }}
+upsc() {{ echo OL; }}
 systemctl() {{
     case "$1" in
         is-active)
@@ -462,12 +466,14 @@ def test_rollback_does_not_start_old_monitor_after_state_migration(tmp_path):
         + """
 STATE_INCOMPATIBLE=yes
 if restore_active_state; then exit 1; fi
-test ! -e "$EVENT_LOG"
+grep -Fx 'restart nut-server' "$EVENT_LOG"
+grep -Fx 'restart nut-monitor' "$EVENT_LOG"
+! grep -Fx 'restart ups-battery-monitor' "$EVENT_LOG"
 """
     )
     result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
-    assert "services will not restart automatically" in result.stderr
+    assert "incompatible monitor will not restart" in result.stderr
 
 
 def test_install_rollback_leaves_previously_inactive_units_inactive(tmp_path):
@@ -570,6 +576,46 @@ def test_install_defers_enable_until_runtime_verification():
     assert enablement > verification
 
 
+def test_install_rejects_unknown_status_after_switch(tmp_path):
+    source = INSTALL.read_text()
+    section = source[
+        source.index("# Start and prove the new provider") : source.index(
+            "\n# Optional user-owned integration"
+        )
+    ]
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    (runtime / "ups-virtual.dev").write_text("fixture")
+    upsmon = tmp_path / "upsmon.conf"
+    upsmon.write_text("MONITOR cyberpower@localhost 1 x y primary\n")
+    calls = tmp_path / "calls"
+    command = f"""
+set -euo pipefail
+DRY_RUN=no
+UPS_VIRTUAL_NAME=cyberpower-virtual
+UPSMON_CONF={shlex.quote(str(upsmon))}
+RUNTIME_DIR={shlex.quote(str(runtime))}
+TRANSACTION_ROOT={shlex.quote(str(tmp_path))}
+CALLS={shlex.quote(str(calls))}
+TRANSACTION_ACTIVE=yes
+{_transaction_helpers()}
+log_info() {{ :; }}
+log_ok() {{ :; }}
+log_error() {{ echo "$*" >&2; }}
+bounded_restart() {{ :; }}
+run_cmd() {{ "$@"; }}
+systemctl() {{ if [[ "$1" == enable ]]; then echo enabled >> "$CALLS"; fi; }}
+journalctl() {{ :; }}
+timeout() {{ if [[ -e "$CALLS" ]]; then echo UNKNOWN; else touch "$CALLS"; echo OL; fi; }}
+{section}
+"""
+    result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, check=False)
+    assert result.returncode != 0
+    assert "MONITOR cyberpower-virtual@localhost" in upsmon.read_text()
+    assert "usable power status" in result.stderr
+    assert "enabled" not in calls.read_text()
+
+
 def test_failed_restore_copy_does_not_replace_target(tmp_path):
     target = tmp_path / "target"
     target.write_text("current\n")
@@ -601,6 +647,7 @@ def test_config_switch_ignores_comments_and_unrelated_sections(tmp_path):
 set -euo pipefail
 DRY_RUN=no
 RUNTIME_DIR=/run/test
+UPS_VIRTUAL_NAME=cyberpower-virtual
 NUT_CONFIG={shlex.quote(str(nut))}
 UPSMON_CONF={shlex.quote(str(upsmon))}
 TRANSACTION_ROOT={shlex.quote(str(tmp_path))}
@@ -612,6 +659,7 @@ run_cmd() {{ :; }}
 bounded_restart() {{ :; }}
 systemctl() {{ return 1; }}
 sleep() {{ :; }}
+route_readable() {{ :; }}
 {source[start:end]}
 """
     result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, check=False)
@@ -697,6 +745,110 @@ exit 1
     assert result.returncode == 1
     assert backup.read_text() == "original\n"
     assert str(transaction) in result.stderr
+
+
+@pytest.mark.parametrize(("signal", "status"), [("HUP", 129), ("INT", 130), ("TERM", 143)])
+@pytest.mark.parametrize("rollback_fails", [False, True])
+def test_signal_runs_rollback_and_preserves_failed_backup(tmp_path, signal, status, rollback_fails):
+    transaction = tmp_path / "ups-battery-monitor-install.test"
+    transaction.mkdir()
+    (transaction / "backup").write_text("original")
+    events = tmp_path / "events"
+    source = INSTALL.read_text()
+    traps = source[
+        source.index("trap finish_transaction EXIT") : source.index("\n# === PRIVATE BATTERY STATE")
+    ]
+    command = f"""
+TRANSACTION_ROOT={shlex.quote(str(transaction))}
+TMPDIR={shlex.quote(str(tmp_path))}
+TRANSACTION_ACTIVE=yes
+log_error() {{ echo "$*" >&2; }}
+{_transaction_helpers()}
+rollback_transaction() {{ echo rollback > {shlex.quote(str(events))}; return {int(rollback_fails)}; }}
+{traps}
+kill -s {signal} $$
+"""
+    result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, check=False)
+    assert result.returncode == status
+    assert events.read_text().strip() == "rollback"
+    assert transaction.exists() == rollback_fails
+
+
+def test_incompatible_virtual_route_is_not_restarted(tmp_path):
+    command = (
+        _runtime_state_test_command(tmp_path)
+        + """
+printf 'MONITOR cyberpower-virtual@localhost 1 x y primary\\n' > "$UPSMON_CONF"
+STATE_INCOMPATIBLE=yes
+upsc() { return 1; }
+if restore_active_state; then exit 1; fi
+! grep -Fx 'restart ups-battery-monitor' "$EVENT_LOG"
+! grep -Fx 'restart nut-monitor' "$EVENT_LOG"
+"""
+    )
+    result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    assert "cannot verify the saved consumer route" in result.stderr
+
+
+def test_signal_rolls_back_real_files_and_physical_route_despite_second_signal(tmp_path):
+    transaction = tmp_path / "ups-battery-monitor-install.test"
+    transaction.mkdir()
+    targets = [tmp_path / name for name in ("service", "driver", "nut", "upsmon")]
+    for target in targets:
+        target.write_text("old\n")
+    targets[3].write_text("MONITOR cyberpower@localhost 1 x y primary\n")
+    source = INSTALL.read_text()
+    traps = source[
+        source.index("trap finish_transaction EXIT") : source.index("\n# === PRIVATE BATTERY STATE")
+    ]
+    command = (
+        _runtime_state_test_command(tmp_path)
+        + f"""
+TMPDIR={shlex.quote(str(tmp_path))}
+TRANSACTION_ROOT={shlex.quote(str(transaction))}
+SERVICE_DST={shlex.quote(str(targets[0]))}
+VIRTUAL_DRIVER_DST={shlex.quote(str(targets[1]))}
+NUT_CONFIG={shlex.quote(str(targets[2]))}
+UPSMON_CONF={shlex.quote(str(targets[3]))}
+TARGET_WANTS_LINK={shlex.quote(str(tmp_path / "target.link"))}
+MONITOR_WANTS_LINK={shlex.quote(str(tmp_path / "monitor.link"))}
+MONITOR_WANTS_DIR={shlex.quote(str(tmp_path / "wants"))}
+MONITOR_WANTS_DIR_CREATED=no
+backup_transaction_file "$SERVICE_DST" service
+backup_transaction_file "$VIRTUAL_DRIVER_DST" virtual-driver
+backup_transaction_file "$NUT_CONFIG" nut-config
+backup_transaction_file "$UPSMON_CONF" upsmon
+backup_transaction_link "$TARGET_WANTS_LINK" target-wants
+backup_transaction_link "$MONITOR_WANTS_LINK" monitor-wants
+printf 'MONITOR cyberpower-virtual@localhost 1 x y primary\\n' > "$UPSMON_CONF"
+STATE_INCOMPATIBLE=yes
+TRANSACTION_ACTIVE=yes
+timeout() {{ shift; if [[ "$1" == systemctl && "$2" == stop ]]; then kill -s TERM $$; fi; "$@"; }}
+{traps}
+kill -s TERM $$
+"""
+    )
+    result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, check=False)
+    assert result.returncode == 143, result.stderr
+    assert targets[3].read_text() == "MONITOR cyberpower@localhost 1 x y primary\n"
+    events = (tmp_path / "runtime-events.log").read_text()
+    assert "restart nut-monitor" in events, result.stderr
+    assert "restart ups-battery-monitor" not in events
+    assert transaction.exists()  # Incompatible private state requires manual recovery.
+
+
+@pytest.mark.parametrize(
+    ("status", "valid"), [("OL CHRG", True), ("OB LB", True), ("", False), ("UNKNOWN", False)]
+)
+def test_route_requires_actual_power_status(status, valid):
+    command = f"""
+timeout() {{ printf '%s\\n' {shlex.quote(status)}; }}
+{_transaction_helpers()}
+route_readable cyberpower@localhost
+"""
+    result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, check=False)
+    assert (result.returncode == 0) is valid
 
 
 def test_motd_owner_install_rejects_symlink(tmp_path):

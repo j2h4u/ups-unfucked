@@ -71,6 +71,12 @@ bounded_restart() {
     return 1
 }
 
+route_readable() {
+    local status
+    status=$(timeout 10s upsc "$1" ups.status 2>/dev/null) || return 1
+    [[ " $status " == *" OL "* || " $status " == *" OB "* ]]
+}
+
 # === PREREQUISITE VALIDATION ===
 
 log_info "Validating prerequisites..."
@@ -397,6 +403,10 @@ restore_transaction_file() {
 
 # shellcheck disable=SC2317 # Called from the EXIT trap through rollback_transaction.
 restore_enabled_state() {
+    if [[ "${STATE_INCOMPATIBLE:-no}" == "yes" ]]; then
+        systemctl disable ups-battery-monitor >/dev/null 2>&1 || return 1
+        return 0
+    fi
     case "$MONITOR_ENABLED_BEFORE" in
         enabled)
             systemctl enable ups-battery-monitor >/dev/null 2>&1
@@ -424,10 +434,12 @@ restore_active_state() {
     local server_ready="yes"
     local monitor_ready="yes"
 
+    local route
+    route=$(awk '$1 == "MONITOR" && ($2 == "cyberpower@localhost" || $2 == "cyberpower-virtual@localhost") { route=$2; count++ } END { if (count == 1) print route; else exit 1 }' "$UPSMON_CONF") || route=""
     if [[ "${STATE_INCOMPATIBLE:-no}" == "yes" ]]; then
-        log_error "Private state was migrated or converted; services will not restart automatically"
-        log_error "Preserve both state locations and transaction backup; inspect compatibility before restoring service"
-        return 1
+        log_error "Private state was migrated or converted; incompatible monitor will not restart"
+        restore_status=1
+        monitor_ready="no"
     fi
     if [[ "$NUT_SERVER_ACTIVE_BEFORE" == "yes" ]]; then
         if ! bounded_restart nut-server >/dev/null 2>&1; then
@@ -437,14 +449,14 @@ restore_active_state() {
         fi
     fi
     if [[ "$MONITOR_ACTIVE_BEFORE" == "yes" ]]; then
-        if [[ "$server_ready" == "yes" ]]; then
+        if [[ "$server_ready" == "yes" && "$monitor_ready" == "yes" ]]; then
             if ! bounded_restart ups-battery-monitor >/dev/null 2>&1; then
                 log_error "Rollback could not restart previously active ups-battery-monitor"
                 restore_status=1
                 monitor_ready="no"
             fi
         else
-            log_error "Rollback skipped ups-battery-monitor because nut-server restore failed"
+            log_error "Rollback skipped ups-battery-monitor because its prerequisites are unavailable or incompatible"
             restore_status=1
             monitor_ready="no"
         fi
@@ -461,13 +473,13 @@ restore_active_state() {
         fi
     fi
     if [[ "$NUT_MONITOR_ACTIVE_BEFORE" == "yes" ]]; then
-        if [[ "$server_ready" == "yes" ]]; then
-            if ! bounded_restart nut-monitor >/dev/null 2>&1; then
+        if [[ "$server_ready" == "yes" && -n "$route" && ( "$route" != "${UPS_VIRTUAL_NAME}@localhost" || "$monitor_ready" == "yes" ) ]] && route_readable "$route"; then
+            if ! bounded_restart nut-monitor >/dev/null 2>&1 || ! systemctl is-active --quiet nut-monitor || ! route_readable "$route"; then
                 log_error "Rollback could not restart previously active nut-monitor"
                 restore_status=1
             fi
         else
-            log_error "Rollback skipped nut-monitor because nut-server restore failed"
+            log_error "Rollback cannot verify the saved consumer route; nut-monitor was not restarted"
             restore_status=1
         fi
     fi
@@ -496,14 +508,18 @@ rollback_transaction() {
     if [[ "$DRY_RUN" != "yes" ]]; then
         systemctl daemon-reload >/dev/null 2>&1 || rollback_status=1
         restore_enabled_state || rollback_status=1
-        restore_active_state || rollback_status=1
+        if [[ "$rollback_status" -eq 0 ]]; then
+            restore_active_state || rollback_status=1
+        else
+            log_error "Rollback cannot safely restart services after a restore failure"
+        fi
     fi
     set -e
     TRANSACTION_ACTIVE="no"
     if [[ "$rollback_status" -ne 0 ]]; then
         log_error "Rollback was incomplete; inspect the installation targets before retrying"
     else
-        log_ok "Installation targets restored exactly"
+        log_ok "Installation targets and saved consumer route restored"
     fi
     return "$rollback_status"
 }
@@ -525,6 +541,7 @@ cleanup_transaction() {
 # shellcheck disable=SC2317 # Registered as an EXIT trap below.
 finish_transaction() {
     local status=$?
+    trap '' HUP INT TERM
     if [[ "$status" -ne 0 && "$TRANSACTION_ACTIVE" == "yes" ]]; then
         if ! rollback_transaction; then
             log_error "Preserving transaction backup for manual recovery: $TRANSACTION_ROOT"
@@ -536,6 +553,9 @@ finish_transaction() {
 }
 
 trap finish_transaction EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # === PRIVATE BATTERY STATE ===
 # The daemon keeps its model and two JSONL files together under XDG state.
@@ -854,6 +874,14 @@ fi
 sleep 2
 log_ok "Services settled"
 
+# Start and prove the new provider before changing the consumer route.
+run_cmd bounded_restart ups-battery-monitor
+run_cmd bounded_restart "nut-driver@${UPS_VIRTUAL_NAME}"
+if ! route_readable "${UPS_VIRTUAL_NAME}@localhost"; then
+    log_error "Virtual UPS is not readable; refusing to switch the consumer route"
+    exit 1
+fi
+
 # === UPSMON SWITCHOVER TO VIRTUAL UPS ===
 
 if awk '$1 == "MONITOR" && $2 == "cyberpower@localhost" { found = 1 } END { exit !found }' "$UPSMON_CONF" 2>/dev/null; then
@@ -882,12 +910,7 @@ fi
 
 log_info "Enabling and starting ups-battery-monitor service..."
 
-run_cmd bounded_restart ups-battery-monitor
-log_ok "Monitor service (re)started"
-
-# Restart the exact virtual driver after NUT has reloaded its configuration.
-run_cmd bounded_restart "nut-driver@${UPS_VIRTUAL_NAME}"
-log_ok "NUT dummy-ups driver (re)started"
+log_ok "Monitor and virtual NUT driver started before route switch"
 
 # === POST-INSTALL VERIFICATION ===
 
@@ -918,10 +941,10 @@ fi
 
 # Test virtual UPS readability
 log_info "Testing NUT access to virtual UPS..."
-if upsc "${UPS_VIRTUAL_NAME}@localhost" >/dev/null 2>&1; then
-    log_ok "NUT dummy-ups readable (${UPS_VIRTUAL_NAME}@localhost)"
+if route_readable "${UPS_VIRTUAL_NAME}@localhost"; then
+    log_ok "NUT dummy-ups reports power status (${UPS_VIRTUAL_NAME}@localhost)"
 else
-    log_error "Failed to read ${UPS_VIRTUAL_NAME} via upsc"
+    log_error "Virtual UPS does not report a usable power status"
     log_error "Daemon logs:"
     journalctl -u ups-battery-monitor -n 20 --no-pager >&2
     exit 1
