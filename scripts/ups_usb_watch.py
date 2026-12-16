@@ -9,14 +9,18 @@ import select
 import subprocess
 import time
 from datetime import UTC, datetime
-from typing import Iterable
+from typing import Iterable, Iterator
 
 if __package__:
     from .ups_notifications import observe
+    from .ups_rtc_watch import VIRTUAL, read_publication
     from .ups_usb_snapshot import snapshot
 else:
     from ups_notifications import observe
+    from ups_rtc_watch import VIRTUAL, read_publication
     from ups_usb_snapshot import snapshot
+
+STARTUP_GRACE_S = 120
 
 
 def emit(event: str, *, include_snapshot: bool = False) -> None:
@@ -74,13 +78,37 @@ def watch(lines: Iterable[str | None]) -> None:
                 emit("recovery")
 
 
+def startup_lines(lines: Iterator[str | None]):
+    # journalctl follows new entries only: readiness may predate this watcher.
+    ready = False
+    for line in lines:
+        if line is None:
+            expired = time.clock_gettime(time.CLOCK_BOOTTIME) >= STARTUP_GRACE_S
+            publication = read_publication(VIRTUAL, time.time(), 5)
+            fresh = "ups.safety.freshness: fresh" in publication
+            if fresh and not ready:
+                ready = True
+                yield "UPS_POLL_EDGE=recovery"
+            if expired:
+                if not fresh:
+                    yield "UPS_POLL_EDGE=loss"
+                yield from lines
+                return
+        event = edge(line)
+        if event == "recovery":
+            ready = True
+        if ready or event != "loss":
+            yield line
+
+
 def journal_lines(stream):
     pending = b""
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic()
     while True:
         ready, _, _ = select.select([stream], [], [], max(0, deadline - time.monotonic()))
         if time.monotonic() >= deadline:
-            deadline = time.monotonic() + 10
+            remaining = STARTUP_GRACE_S - time.clock_gettime(time.CLOCK_BOOTTIME)
+            deadline = time.monotonic() + (min(10, remaining) if remaining > 0 else 10)
             yield None
         if not ready:
             continue
@@ -106,7 +134,7 @@ def main() -> int:
         text=True,
     ) as process:
         assert process.stdout is not None
-        watch(journal_lines(process.stdout))
+        watch(startup_lines(journal_lines(process.stdout)))
     return process.returncode or 0
 
 
