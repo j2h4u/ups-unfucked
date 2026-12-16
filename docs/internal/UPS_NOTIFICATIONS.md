@@ -4,6 +4,14 @@ The optional user service uses the existing Dagster notification sender and its
 existing host-side configuration. The monitor and the shutdown decision never
 wait for network delivery. The USB watcher must already be installed.
 
+For an outage after readiness, the watcher records the loss and diagnostic
+snapshot immediately, but sends the optional alert only after 15 uninterrupted
+seconds of observed unavailability. Recovery cancels it; repeated failures do
+not restart the timer, and each outage gets at most one alert. At cold boot, the
+first fresh publication is allowed 120 seconds from system boot, while the same
+15-second observed-unavailability threshold still applies. A late-starting
+watcher alerts after 15 seconds of observed unavailability.
+
 To install on the intended host, link the two notification units, install the
 USB watcher drop-in, reload the user manager and enable the path and service.
 The service runs once at user-manager startup to report an RTC shutdown from a

@@ -79,12 +79,13 @@ NUT, change the driver, or attempt automatic USB repair. The user running the
 unit must be able to read the monitor journal with
 `journalctl -u ups-battery-monitor.service`.
 
-At startup, the watcher allows 120 seconds from system boot—not from watcher
-start—for the first fresh virtual publication. If it is still missing or stale
-after that, the watcher records a loss and diagnostic snapshot, including when
-it starts late and the monitor has never logged. This uses the existing optional
-loss alert, not a new event. Losses after readiness are recorded without delay;
-shutdown behavior is unchanged.
+After readiness, a loss is recorded with a diagnostic snapshot immediately;
+the optional alert is sent only after 15 consecutive seconds of observed
+unavailability. Recovery cancels the alert, repeated failures do not restart
+the timer, and each outage gets at most one alert. If monitoring never starts,
+alert when both 120 seconds from system boot and 15 seconds observed by the
+watcher have elapsed; these periods are not stacked. Shutdown behavior is
+unchanged.
 
 Enable it with:
 
