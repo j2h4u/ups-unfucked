@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from statistics import mean
 
+from scripts.empirical import Example, Reading, predict, summarize
 from src.adapters.battery_history import canonical_timestamp
 from src.adapters.jsonl_errors import EventStoreError
 from src.adapters.minimal_event_file import TelemetrySample, read
@@ -24,6 +25,7 @@ from src.domain.model_feedback import (
     pooled_ir_estimate,
 )
 from src.domain.values import MAX_IR_K, MIN_IR_K, FrozenModelSnapshot, status_flags
+from src.ema_filter import EMAFilter
 from src.monitor_config import STATE_DIR
 
 GRID = (0.005, 0.010, 0.015, 0.020, 0.025, 0.030, 0.035, 0.040)
@@ -93,7 +95,7 @@ def _pair(rows: list[TelemetrySample]) -> Pair | None:
     )
     if target is None or (_time(target) - _time(origin)).total_seconds() > 311:
         return None
-    return Pair(start, _time(rows[-1]), origin, target, tuple(prefix[: prefix.index(target) + 1]))
+    return Pair(start, _time(rows[-1]), origin, target, tuple(prefix))
 
 
 def _pairs(
@@ -201,7 +203,11 @@ def _errors(pair: Pair, snapshot: FrozenModelSnapshot, k: float, mode: str = "co
     else:
         samples = pair.samples
         origin_index = samples.index(pair.origin)
-        selected = samples[: origin_index + 1] if mode == "causal" else samples[origin_index:]
+        selected = (
+            samples[: origin_index + 1]
+            if mode == "causal"
+            else samples[origin_index : samples.index(pair.target) + 1]
+        )
         intervals = [
             (a["load_pct"], (_time(b) - _time(a)).total_seconds())
             for a, b in zip(selected, selected[1:], strict=False)
@@ -250,6 +256,84 @@ def _pooled_report(
             )
         else:
             lines.append(f"Pooled held-out events: 0; {mode} comparison unavailable")
+    return lines
+
+
+def _event_minima(
+    pair: Pair, snapshot: FrozenModelSnapshot, training: list[Example]
+) -> tuple[dict[str, list[float]], list[Example]]:
+    readings: list[Reading] = []
+    for row in pair.samples:
+        voltage, load = row["battery_v"], row["load_pct"]
+        assert voltage is not None and load is not None
+        readings.append(((_time(row) - pair.start).total_seconds(), voltage, load))
+    event: dict[str, list[float]] = {name: [] for name in ("empirical", "saved", "persistence")}
+    examples: list[Example] = []
+    anchor = 60
+    while anchor <= readings[-1][0]:
+        index = next((i for i, row in enumerate(readings) if row[0] >= anchor), None)
+        if index is None:
+            break
+        end = next(
+            (
+                i
+                for i in range(index + 1, len(readings))
+                if readings[i][0] - readings[index][0] >= 300
+            ),
+            None,
+        )
+        if end is None:
+            break
+        if readings[end][0] - readings[index][0] <= 311:
+            history = readings[: index + 1]
+            actual = min(row[1] for row in readings[index + 1 : end + 1])
+            examples.append((summarize(history), actual))
+            prediction = predict(history, training)
+            if prediction is not None:
+                ema = EMAFilter()
+                for _, voltage, load in history:
+                    ema.add_sample(voltage, load)
+                assert ema.voltage is not None and ema.load is not None
+                forecasts = (
+                    prediction,
+                    project(
+                        ema.voltage,
+                        ema.load,
+                        snapshot.ir_k_v_per_pp,
+                        snapshot,
+                        readings[end][0] - readings[index][0],
+                    ),
+                    readings[index][1],
+                )
+                for name, forecast in zip(event, forecasts, strict=True):
+                    event[name].append(round(forecast - actual, 10))
+        anchor += 60
+    return event, examples
+
+
+def _minimum_report(pairs: list[Pair], snapshot: FrozenModelSnapshot) -> list[str]:
+    training: list[Example] = []
+    results: dict[str, list[list[float]]] = {
+        name: [] for name in ("empirical", "saved", "persistence")
+    }
+    for pair in pairs:
+        event, examples = _event_minima(pair, snapshot, training)
+        for name in results:
+            if event[name]:
+                results[name].append(event[name])
+        training.extend(examples)
+    lines = ["Exploratory five-minute minimum voltage evaluation; not for shutdown decisions."]
+    for name, events in results.items():
+        errors = [error for event in events for error in event]
+        if errors:
+            lines.append(
+                f"  {name}: events={len(events)} windows={len(errors)} "
+                f"equal-event MAE={mean(mean(abs(e) for e in event) for event in events):.3f} V "
+                f"mean overprediction={mean(mean(max(e, 0) for e in event) for event in events):.3f} V "
+                f"over >0.1 V={sum(e > 0.1 for e in errors)} under >0.1 V={sum(e < -0.1 for e in errors)}"
+            )
+        else:
+            lines.append(f"  {name}: events=0 windows=0; comparison unavailable")
     return lines
 
 
@@ -318,6 +402,7 @@ def evaluate(state_dir: Path) -> str:
         "no capacity inference or automatic changes. Voltage readings are quantized; "
         "grid differences below 0.1 V do not identify k."
     )
+    lines.extend(_minimum_report(pairs, snapshot))
     return "\n".join(lines)
 
 
