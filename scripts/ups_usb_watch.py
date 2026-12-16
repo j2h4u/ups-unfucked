@@ -9,7 +9,7 @@ import select
 import subprocess
 import time
 from datetime import UTC, datetime
-from typing import Iterable, Iterator
+from typing import Iterable, Iterator, NamedTuple
 
 if __package__:
     from .ups_notifications import observe
@@ -21,6 +21,11 @@ else:
     from ups_usb_snapshot import snapshot
 
 STARTUP_GRACE_S = 120
+LOSS_DELAY_S = 15
+
+
+class BootLoss(NamedTuple):
+    since: float
 
 
 def emit(event: str, *, include_snapshot: bool = False) -> None:
@@ -46,41 +51,43 @@ def edge(line: str | None) -> str | None:
     return "loss" if loss else "recovery"
 
 
-def watch(lines: Iterable[str | None]) -> None:
+def watch(lines: Iterable[str | None | BootLoss]) -> None:
     unavailable = False
     release_pending = False
-    loss_pending = False
+    loss_at = None
     for line in lines:
-        event = edge(line)
+        event = "loss" if isinstance(line, BootLoss) else edge(line)
         if event == "recovery":
-            loss_pending = False
+            loss_at = None
         if (
             release_pending
             and (line is None or event == "loss")
             and observe("recovery") is not False
         ):
             release_pending = False
-            if loss_pending:
-                observe("loss")
-                loss_pending = False
         if event == "loss" and not unavailable:
             unavailable = True
-            if release_pending:
-                loss_pending = True
-            else:
-                observe("loss")
+            loss_at = line.since if isinstance(line, BootLoss) else time.monotonic()
             emit("loss", include_snapshot=True)
         elif event == "recovery":
-            loss_pending = False
             release_pending = observe("recovery") is False
             if unavailable:
                 unavailable = False
                 emit("recovery")
+        if (
+            line is None
+            and loss_at is not None
+            and not release_pending
+            and time.monotonic() - loss_at >= LOSS_DELAY_S
+        ):
+            observe("loss")
+            loss_at = None
 
 
 def startup_lines(lines: Iterator[str | None]):
     # journalctl follows new entries only: readiness may predate this watcher.
     ready = False
+    started = time.monotonic()
     for line in lines:
         if line is None:
             expired = time.clock_gettime(time.CLOCK_BOOTTIME) >= STARTUP_GRACE_S
@@ -91,7 +98,10 @@ def startup_lines(lines: Iterator[str | None]):
                 yield "UPS_POLL_EDGE=recovery"
             if expired:
                 if not fresh:
-                    yield "UPS_POLL_EDGE=loss"
+                    before = time.monotonic()
+                    yield BootLoss(started) if not ready else "UPS_POLL_EDGE=loss"
+                    if time.monotonic() - before < 1:
+                        yield None
                 yield from lines
                 return
         event = edge(line)
@@ -104,21 +114,26 @@ def startup_lines(lines: Iterator[str | None]):
 def journal_lines(stream):
     pending = b""
     deadline = time.monotonic()
+    reread = False
     while True:
         ready, _, _ = select.select([stream], [], [], max(0, deadline - time.monotonic()))
+        if ready:
+            chunk = os.read(stream.fileno(), 65536)
+            if not chunk:
+                return
+            pending += chunk
+            before_delivery = time.monotonic()
+            while b"\n" in pending:
+                line, pending = pending.split(b"\n", 1)
+                yield line.decode("utf-8", errors="replace")
+            # Read buffered recovery after slow delivery, but still tick under noisy traffic.
+            if time.monotonic() - before_delivery >= 1 and not reread:
+                reread = True
+                continue
+        reread = False
         if time.monotonic() >= deadline:
-            remaining = STARTUP_GRACE_S - time.clock_gettime(time.CLOCK_BOOTTIME)
-            deadline = time.monotonic() + (min(10, remaining) if remaining > 0 else 10)
+            deadline = time.monotonic() + 1
             yield None
-        if not ready:
-            continue
-        chunk = os.read(stream.fileno(), 65536)
-        if not chunk:
-            return
-        pending += chunk
-        while b"\n" in pending:
-            line, pending = pending.split(b"\n", 1)
-            yield line.decode("utf-8", errors="replace")
 
 
 def main() -> int:

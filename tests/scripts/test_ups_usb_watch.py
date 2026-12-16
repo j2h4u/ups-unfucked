@@ -16,6 +16,71 @@ def no_notifications(monkeypatch):
     monkeypatch.setattr(ups_usb_watch, "observe", lambda _event: None)
 
 
+def timed(monkeypatch, entries):
+    now = [0.0]
+    monkeypatch.setattr(ups_usb_watch.time, "monotonic", lambda: now[0])
+
+    def lines():
+        for at, line in entries:
+            now[0] = at
+            yield line
+
+    return lines()
+
+
+def test_delay_cancels_and_resets(monkeypatch):
+    events = []
+    monkeypatch.setattr(ups_usb_watch, "observe", events.append)
+    monkeypatch.setattr(ups_usb_watch, "snapshot", lambda: {})
+
+    def lines():
+        yield from timed(monkeypatch, [(0, "UPS_POLL_EDGE=loss"), (14.9, None)])
+        assert events == []
+        yield "UPS_POLL_EDGE=recovery"
+        yield from timed(monkeypatch, [(20, "UPS_POLL_EDGE=loss"), (34.9, None)])
+        assert events == ["recovery"]
+        yield from timed(monkeypatch, [(35, None)])
+
+    ups_usb_watch.watch(lines())
+    assert events == ["recovery", "loss"]
+
+
+def test_mid_boot_watcher_credits_observed_unready_time(monkeypatch, tmp_path):
+    events = []
+    monkeypatch.setattr(
+        ups_usb_watch,
+        "observe",
+        lambda event: events.append((event, ups_usb_watch.time.monotonic())),
+    )
+    monkeypatch.setattr(ups_usb_watch, "snapshot", lambda: {})
+    monkeypatch.setattr(ups_usb_watch, "VIRTUAL", tmp_path / "missing")
+    monkeypatch.setattr(
+        ups_usb_watch.time, "clock_gettime", lambda _: 110 + ups_usb_watch.time.monotonic()
+    )
+
+    journal = timed(monkeypatch, [(0, None), (10, None), (14.9, None), (15, None)])
+    ups_usb_watch.watch(ups_usb_watch.startup_lines(journal))
+    assert events == [("loss", 15)]
+
+
+def test_slow_snapshot_reads_buffered_recovery_before_tick(monkeypatch):
+    now = [0.0]
+    events = []
+    chunks = iter([b"UPS_POLL_EDGE=loss\n", b"UPS_POLL_EDGE=recovery\n", b""])
+    monkeypatch.setattr(ups_usb_watch.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(ups_usb_watch.select, "select", lambda *_: ([1], [], []))
+    monkeypatch.setattr(ups_usb_watch.os, "read", lambda *_: next(chunks))
+    monkeypatch.setattr(ups_usb_watch, "observe", events.append)
+
+    def snapshot():
+        now[0] = 20
+        return {}
+
+    monkeypatch.setattr(ups_usb_watch, "snapshot", snapshot)
+    ups_usb_watch.watch(ups_usb_watch.journal_lines(SimpleNamespace(fileno=lambda: 1)))
+    assert events == ["recovery"]
+
+
 def test_outages_capture_once_and_recover(monkeypatch, capsys):
     monkeypatch.setattr(ups_usb_watch, "snapshot", lambda: {"device": "present"})
     ups_usb_watch.watch(
@@ -78,7 +143,16 @@ def test_failed_release_retries_and_preserves_next_loss(monkeypatch, capsys):
     monkeypatch.setattr(ups_usb_watch, "observe", observe)
     monkeypatch.setattr(ups_usb_watch, "snapshot", lambda: {})
     ups_usb_watch.watch(
-        ["Safety poll unavailable: a", "Safety poll ready", "Safety poll unavailable: b", None]
+        timed(
+            monkeypatch,
+            [
+                (0, "Safety poll unavailable: a"),
+                (15, None),
+                (16, "Safety poll ready"),
+                (17, "Safety poll unavailable: b"),
+                (32, None),
+            ],
+        )
     )
     assert events == ["loss", "recovery", "recovery", "recovery", "loss"]
     assert [json.loads(line)["event"] for line in capsys.readouterr().out.splitlines()] == [
@@ -135,7 +209,17 @@ def test_failed_initial_loss_is_not_retried_on_duplicate_or_idle(monkeypatch, ca
     events = []
     monkeypatch.setattr(ups_usb_watch, "observe", lambda event: events.append(event) or False)
     monkeypatch.setattr(ups_usb_watch, "snapshot", lambda: {})
-    ups_usb_watch.watch(["UPS_POLL_EDGE=loss changed", "UPS_POLL_EDGE=loss changed", None])
+    ups_usb_watch.watch(
+        timed(
+            monkeypatch,
+            [
+                (0, "UPS_POLL_EDGE=loss changed"),
+                (14, "UPS_POLL_EDGE=loss changed"),
+                (15, None),
+                (16, None),
+            ],
+        )
+    )
     assert events == ["loss"]
     assert json.loads(capsys.readouterr().out)["event"] == "loss"
 
@@ -162,7 +246,16 @@ def test_real_reservation_recovers_after_write_failure(tmp_path, monkeypatch, ca
 
     monkeypatch.setattr(notifications.os, "replace", flaky_replace)
     ups_usb_watch.watch(
-        ["Safety poll unavailable: a", "Safety poll ready", "Safety poll unavailable: b", None]
+        timed(
+            monkeypatch,
+            [
+                (0, "Safety poll unavailable: a"),
+                (15, None),
+                (16, "Safety poll ready"),
+                (17, "Safety poll unavailable: b"),
+                (32, None),
+            ],
+        )
     )
     assert len(sent) == 2
     assert sent[0][4] != sent[1][4]
@@ -189,17 +282,18 @@ def test_boot_without_monitoring_alerts_once(monkeypatch, tmp_path, publication)
     uptime = iter([119, 120])
     monkeypatch.setattr(ups_usb_watch.time, "clock_gettime", lambda _: next(uptime))
 
-    def journal():
-        yield None
-        assert not events
-        yield None
-        assert events == ["loss"]
-        yield None
-        yield "UPS_POLL_EDGE=loss"
-        yield "UPS_POLL_EDGE=recovery"
-        yield "UPS_POLL_EDGE=loss"
-
-    ups_usb_watch.watch(ups_usb_watch.startup_lines(journal()))
+    journal = timed(
+        monkeypatch,
+        [
+            (0, None),
+            (120, None),
+            (121, "UPS_POLL_EDGE=loss"),
+            (122, "UPS_POLL_EDGE=recovery"),
+            (123, "UPS_POLL_EDGE=loss"),
+            (138, None),
+        ],
+    )
+    ups_usb_watch.watch(ups_usb_watch.startup_lines(journal))
     assert events == ["loss", "recovery", "loss"]
 
 
@@ -218,11 +312,22 @@ def test_late_restarts_deduplicate_until_recovery(monkeypatch, tmp_path, capsys)
         notifications.subprocess, "Popen", lambda command, **_: sent.append(command)
     )
 
-    ups_usb_watch.watch(ups_usb_watch.startup_lines(iter([None])))
-    ups_usb_watch.watch(ups_usb_watch.startup_lines(iter([None])))
+    ups_usb_watch.watch(ups_usb_watch.startup_lines(timed(monkeypatch, [(0, None), (15, None)])))
+    ups_usb_watch.watch(ups_usb_watch.startup_lines(timed(monkeypatch, [(0, None), (15, None)])))
     assert len(sent) == 1
     ups_usb_watch.watch(
-        ups_usb_watch.startup_lines(iter([None, "UPS_POLL_EDGE=recovery", "UPS_POLL_EDGE=loss"]))
+        ups_usb_watch.startup_lines(
+            timed(
+                monkeypatch,
+                [
+                    (0, None),
+                    (15, None),
+                    (16, "UPS_POLL_EDGE=recovery"),
+                    (17, "UPS_POLL_EDGE=loss"),
+                    (32, None),
+                ],
+            )
+        )
     )
     assert len(sent) == 2
     assert sent[0][4] != sent[1][4]
@@ -249,7 +354,7 @@ def test_slow_boot_and_late_watcher_do_not_send_false_loss(monkeypatch, tmp_path
     assert events == ["recovery", "recovery"]
 
 
-def test_early_loss_after_missed_ready_is_immediate(monkeypatch, tmp_path):
+def test_early_loss_after_missed_ready_is_delayed(monkeypatch, tmp_path):
     path = tmp_path / "virtual.dev"
     path.write_text("ups.safety.freshness: fresh\n")
     monkeypatch.setattr(ups_usb_watch, "VIRTUAL", path)
@@ -257,7 +362,11 @@ def test_early_loss_after_missed_ready_is_immediate(monkeypatch, tmp_path):
     monkeypatch.setattr(ups_usb_watch, "snapshot", lambda: {})
     events = []
     monkeypatch.setattr(ups_usb_watch, "observe", events.append)
-    ups_usb_watch.watch(ups_usb_watch.startup_lines(iter([None, "UPS_POLL_EDGE=loss"])))
+    ups_usb_watch.watch(
+        ups_usb_watch.startup_lines(
+            timed(monkeypatch, [(0, None), (1, "UPS_POLL_EDGE=loss"), (16, None)])
+        )
+    )
     assert events == ["recovery", "loss"]
 
 
@@ -268,7 +377,7 @@ def test_retry_tick_under_continuous_unrelated_journal_traffic(monkeypatch):
     monkeypatch.setattr(ups_usb_watch.os, "read", lambda *_: b"unrelated\n")
     stream = SimpleNamespace(fileno=lambda: 1)
     lines = ups_usb_watch.journal_lines(stream)
-    assert next(lines) is None
+    assert next(lines) == "unrelated"
     assert None in [next(lines) for _ in range(10)]
 
 
