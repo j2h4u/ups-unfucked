@@ -19,6 +19,10 @@ compact and honest.
   source.
 - For an offline experiment, run `just model-eval` or `just model-eval /path/to/state`. It is
   read-only and scores voltage five minutes ahead, once per eligible outage after its first minute.
+  Its minimum forecast is separate from the end-of-window replay: training uses only prior complete
+  outages, and predicts the median voltage drop among up to five similar moments, matched by elapsed
+  time, recent voltage, load, and voltage change. This is an evaluation only; it does not affect
+  shutdown behavior or operational safety.
   Compare holding the initial load fixed with extrapolating the first minute’s time-weighted
   Peukert drain and mean load. A separate replay uses actual loads over each interval and at the
   endpoint; it is not a forecast. IR evidence is pooled first-difference OLS across natural

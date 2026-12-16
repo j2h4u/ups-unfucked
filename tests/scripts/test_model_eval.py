@@ -74,6 +74,43 @@ def test_replay_integrates_left_load_over_unequal_intervals_and_uses_target_sag(
     )
 
 
+def test_replay_ignores_samples_after_target() -> None:
+    pair = _load_pair((10.0, 10.0, 20.0, 40.0, 30.0))
+    later = {**pair.target, "at": "2026-01-01T00:06:10Z", "load_pct": 90.0}
+    extended = model_eval.Pair(
+        pair.start, pair.end, pair.origin, pair.target, (*pair.samples, later)
+    )
+    assert model_eval._errors(extended, _snapshot(), 0.02, "replay") == model_eval._errors(
+        pair, _snapshot(), 0.02, "replay"
+    )
+
+
+def test_minimum_windows_train_only_after_event_and_capture_dip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pair = _load_pair((10.0, 10.0, 20.0, 40.0, 30.0))
+    dip = {**pair.samples[3], "battery_v": 11.0}
+    second_origin = {**pair.origin, "at": "2026-01-01T00:02:00Z"}
+    later = {**pair.target, "at": "2026-01-01T00:07:00Z"}
+    pair = model_eval.Pair(
+        pair.start,
+        pair.end,
+        pair.origin,
+        pair.target,
+        (*pair.samples[:3], second_origin, dip, pair.target, later),
+    )
+    seen: list[int] = []
+
+    def prediction(history, training):
+        seen.append(len(training))
+        return 12.0 if training else None
+
+    monkeypatch.setattr(model_eval, "predict", prediction)
+    report = model_eval._minimum_report([pair, pair], _snapshot())
+    assert seen == [0, 0, 2, 2]
+    assert "equal-event MAE=1.000" in report[1]
+
+
 def test_causal_forecast_does_not_use_future_load() -> None:
     snapshot = _snapshot()
     original = _load_pair((10.0, 10.0, 20.0, 40.0, 30.0))
