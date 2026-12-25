@@ -123,7 +123,7 @@ def result_event() -> None:
 
 
 def _send(event: str, identity: str, message: str) -> None:
-    sender = importlib.import_module("dagster_voicenotes.notifications").build_notification_sender
+    sender = importlib.import_module("dagster_speech.notifications").build_notification_sender
     titles = {
         "loss": "ИБП: потеря связи",
         "shutdown": "ИБП: аварийное выключение",
