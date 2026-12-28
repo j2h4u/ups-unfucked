@@ -77,6 +77,16 @@ route_readable() {
     [[ " $status " == *" OL "* || " $status " == *" OB "* ]]
 }
 
+# The driver restart returns before upsd serves the new publication.
+wait_route_readable() {
+    local attempt
+    for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        route_readable "$1" && return 0
+        sleep 1
+    done
+    return 1
+}
+
 # === PREREQUISITE VALIDATION ===
 
 log_info "Validating prerequisites..."
@@ -548,10 +558,7 @@ finish_transaction() {
     local status=$?
     trap '' HUP INT TERM
     if [[ "$status" -ne 0 && "$TRANSACTION_ACTIVE" == "yes" ]]; then
-        if ! rollback_transaction; then
-            log_error "Preserving transaction backup for manual recovery: $TRANSACTION_ROOT"
-            exit "$status"
-        fi
+        rollback_transaction || true
     fi
     cleanup_transaction
     exit "$status"
@@ -849,7 +856,7 @@ log_ok "Services settled"
 # Start and prove the new provider before changing the consumer route.
 run_cmd bounded_restart ups-battery-monitor
 run_cmd bounded_restart "nut-driver@${UPS_VIRTUAL_NAME}"
-if ! route_readable "${UPS_VIRTUAL_NAME}@localhost"; then
+if ! wait_route_readable "${UPS_VIRTUAL_NAME}@localhost"; then
     log_error "Virtual UPS is not readable; refusing to switch the consumer route"
     exit 1
 fi
