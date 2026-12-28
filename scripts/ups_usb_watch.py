@@ -84,29 +84,40 @@ def watch(lines: Iterable[str | None | BootLoss]) -> None:
             loss_at = None
 
 
-def startup_lines(lines: Iterator[str | None]):
+def publication_version():
+    try:
+        info = VIRTUAL.stat()
+        return info.st_ino, info.st_mtime_ns
+    except OSError:
+        return None
+
+
+def monitored_lines(lines: Iterator[str | None]):
     # journalctl follows new entries only: readiness may predate this watcher.
     ready = False
+    unavailable = False
+    loss_version = None
     started = time.monotonic()
     for line in lines:
         if line is None:
             expired = time.clock_gettime(time.CLOCK_BOOTTIME) >= STARTUP_GRACE_S
             publication = read_publication(VIRTUAL, time.time(), 5)
             fresh = "ups.safety.freshness: fresh" in publication
-            if fresh and not ready:
+            if fresh and (not ready or (unavailable and publication_version() != loss_version)):
                 ready = True
+                unavailable = False
                 yield "UPS_POLL_EDGE=recovery"
-            if expired:
-                if not fresh:
-                    before = time.monotonic()
-                    yield BootLoss(started) if not ready else "UPS_POLL_EDGE=loss"
-                    if time.monotonic() - before < 1:
-                        yield None
-                yield from lines
-                return
+            if not fresh and (ready or expired) and not unavailable:
+                unavailable = True
+                loss_version = None
+                yield BootLoss(started) if not ready else "UPS_POLL_EDGE=loss"
         event = edge(line)
         if event == "recovery":
             ready = True
+            unavailable = False
+        elif event == "loss" and ready:
+            unavailable = True
+            loss_version = publication_version()
         if ready or event != "loss":
             yield line
 
@@ -149,7 +160,7 @@ def main() -> int:
         text=True,
     ) as process:
         assert process.stdout is not None
-        watch(startup_lines(journal_lines(process.stdout)))
+        watch(monitored_lines(journal_lines(process.stdout)))
     return process.returncode or 0
 
 

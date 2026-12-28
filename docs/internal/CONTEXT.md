@@ -14,7 +14,9 @@ rules. An ordered background worker persists selected telemetry and derived hist
 communication and publication to the default `/run` tmpfs (including the safety latch) remain in
 the polling thread; they are not covered by persistent-I/O isolation. The monitor does not invoke
 host shutdown; the guarded quick self-test is the only automatic NUT command, and `upsmon` owns
-host shutdown. A publication failure invalidates stale output and stops the daemon.
+host shutdown. Publication writes have a 60-second deadline; invalidating stale output has a
+10-second deadline. A publication failure invalidates stale output and stops the daemon. Systemd
+retries failed starts indefinitely, with a 10-second delay between attempts.
 
 Startup synchronously opens and strictly validates the model; a missing or invalid model prevents
 startup. Archive loading and recovery run in the worker, so they do not delay the first safety

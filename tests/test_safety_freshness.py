@@ -699,6 +699,20 @@ def test_failed_fail_safe_invalidates_old_output(tmp_path: Path, monkeypatch) ->
     assert not exporter.watchdog_healthy
 
 
+def test_default_publication_and_invalidation_deadlines(tmp_path: Path, monkeypatch) -> None:
+    deadlines = []
+
+    def run(operation, *, deadline_s, operation_name):
+        deadlines.append((operation_name, deadline_s))
+        return operation()
+
+    monkeypatch.setattr("src.virtual_ups_exporter._run_with_deadline", run)
+    exporter = VirtualUpsExporter(virtual_ups_path=tmp_path / "ups.dev")
+    _publish_online(exporter)
+    exporter.invalidate_output()
+    assert deadlines == [("publication write", 60.0), ("publication invalidation", 10.0)]
+
+
 def test_blocked_publication_is_detected_by_deadline(tmp_path: Path, monkeypatch) -> None:
     exporter = VirtualUpsExporter(
         virtual_ups_path=tmp_path / "ups.dev",

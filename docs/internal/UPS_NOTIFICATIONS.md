@@ -11,6 +11,9 @@ not restart the timer, and each outage gets at most one alert. At cold boot, the
 first fresh publication is allowed 120 seconds from system boot, while the same
 15-second observed-unavailability threshold still applies. A late-starting
 watcher alerts after 15 seconds of observed unavailability.
+The watcher continues checking the virtual publication during journal silence,
+so a missing, stale, or synthetic publication also starts an outage. A new
+fresh publication closes it, even if the monitor stopped without logging a loss.
 
 To install on the intended host, link the two notification units, install the
 USB watcher drop-in, reload the user manager and enable the path and service.

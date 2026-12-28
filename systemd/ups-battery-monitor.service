@@ -4,10 +4,8 @@ Documentation=https://github.com/j2h4u/ups-battery-monitor
 After=sysinit.target network-online.target nut-server.service
 Wants=network-online.target nut-driver@cyberpower-virtual.service
 ConditionPathExists=/run/nut/
-# Allow three bounded restart attempts in five minutes.  RestartSec=10 prevents
-# a restart storm while still surfacing a persistent fatal safety failure.
-StartLimitIntervalSec=300
-StartLimitBurst=3
+# Keep retrying failures; RestartSec=10 prevents an immediate restart storm.
+StartLimitIntervalSec=0
 
 [Service]
 Type=notify
