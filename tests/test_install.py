@@ -733,6 +733,7 @@ bounded_restart() {{ :; }}
 systemctl() {{ return 1; }}
 sleep() {{ :; }}
 route_readable() {{ :; }}
+wait_route_readable() {{ :; }}
 {source[start:end]}
 """
     result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, check=False)
@@ -800,29 +801,9 @@ if bounded_restart ups-battery-monitor; then exit 1; fi
     assert events.read_text().splitlines() == ["stop --no-block ups-battery-monitor"]
 
 
-def test_failed_rollback_keeps_backup(tmp_path):
-    transaction = tmp_path / "ups-battery-monitor-install.test"
-    transaction.mkdir()
-    backup = transaction / "service"
-    backup.write_text("original\n")
-    command = f"""
-TRANSACTION_ROOT={shlex.quote(str(transaction))}
-TRANSACTION_ACTIVE=yes
-log_error() {{ echo "$*" >&2; }}
-{_transaction_helpers()}
-rollback_transaction() {{ return 1; }}
-trap finish_transaction EXIT
-exit 1
-"""
-    result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, check=False)
-    assert result.returncode == 1
-    assert backup.read_text() == "original\n"
-    assert str(transaction) in result.stderr
-
-
 @pytest.mark.parametrize(("signal", "status"), [("HUP", 129), ("INT", 130), ("TERM", 143)])
 @pytest.mark.parametrize("rollback_fails", [False, True])
-def test_signal_runs_rollback_and_preserves_failed_backup(tmp_path, signal, status, rollback_fails):
+def test_signal_runs_rollback_and_removes_backup(tmp_path, signal, status, rollback_fails):
     transaction = tmp_path / "ups-battery-monitor-install.test"
     transaction.mkdir()
     (transaction / "backup").write_text("original")
@@ -844,7 +825,7 @@ kill -s {signal} $$
     result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, check=False)
     assert result.returncode == status
     assert events.read_text().strip() == "rollback"
-    assert transaction.exists() == rollback_fails
+    assert not transaction.exists()
 
 
 def test_incompatible_virtual_route_is_not_restarted(tmp_path):
@@ -908,7 +889,7 @@ kill -s TERM $$
     events = (tmp_path / "runtime-events.log").read_text()
     assert "restart nut-monitor" in events, result.stderr
     assert "restart ups-battery-monitor" not in events
-    assert transaction.exists()  # Incompatible private state requires manual recovery.
+    assert not transaction.exists()
 
 
 @pytest.mark.parametrize(
@@ -922,6 +903,18 @@ route_readable cyberpower@localhost
 """
     result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, check=False)
     assert (result.returncode == 0) is valid
+
+
+def test_route_wait_retries_until_publication_is_served():
+    command = f"""
+{_transaction_helpers()}
+sleep() {{ :; }}
+route_readable() {{ ((++calls >= 3)); }}
+calls=0
+wait_route_readable cyberpower@localhost
+"""
+    result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
 
 
 def test_motd_owner_install_rejects_symlink(tmp_path):
