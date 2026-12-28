@@ -220,7 +220,7 @@ def test_service_file_service_section_restart_config():
     """
     Test: [Service] restart directives and [Unit] rate-limiting.
 
-    OPS-01: Restart=on-failure, RestartSec=10, bounded retry interval.
+    OPS-01: Restart=on-failure, RestartSec=10, unlimited retry interval.
     """
     config = parse_service_file(SERVICE_FILE_PATH)
 
@@ -237,16 +237,12 @@ def test_service_file_service_section_restart_config():
     assert "RestartSec" in service, "RestartSec missing"
     assert service["RestartSec"] == "10", f"RestartSec should be 10, got '{service['RestartSec']}'"
 
-    # StartLimitIntervalSec belongs in [Unit]. Three attempts in five minutes
-    # are bounded, while RestartSec=10 prevents an immediate restart storm.
+    # Disable the start limit so repeated failures cannot permanently stop monitoring.
     assert "Unit" in config, "[Unit] section missing"
     unit = config["Unit"]
 
     assert "StartLimitIntervalSec" in unit, "StartLimitIntervalSec missing from [Unit]"
-    assert unit["StartLimitIntervalSec"] == "300", (
-        f"StartLimitIntervalSec should be 300, got '{unit['StartLimitIntervalSec']}'"
-    )
-    assert unit["StartLimitBurst"] == "3"
+    assert unit["StartLimitIntervalSec"] == "0"
 
 
 def test_notify_service_waits_indefinitely_for_physical_startup():

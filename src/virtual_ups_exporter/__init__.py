@@ -40,7 +40,8 @@ MAX_PUBLICATION_AGE_SEC = MIN_TELEMETRY_LOSS_GRACE_S
 # memory or scheduler pressure.  The systemd watchdog remains the outer safety
 # boundary; this only prevents a genuinely stuck filesystem call from hanging
 # until then.
-PUBLICATION_DEADLINE_SEC = 10.0
+PUBLICATION_DEADLINE_SEC = 60.0
+INVALIDATION_DEADLINE_SEC = 10.0
 # The UPS reports charge in whole percentage points. Waiting for two steps
 # halves the quantization error before presenting a necessarily approximate ETA.
 RECHARGE_ETA_MIN_GAIN_PERCENT = 2.0
@@ -333,7 +334,7 @@ class VirtualUpsExporter:
         with self._lock:
             _run_with_deadline(
                 self._invalidate_output_locked,
-                deadline_s=self._publication_deadline_s,
+                deadline_s=min(self._publication_deadline_s, INVALIDATION_DEADLINE_SEC),
                 operation_name="publication invalidation",
             )
 
@@ -404,7 +405,7 @@ class VirtualUpsExporter:
         try:
             _run_with_deadline(
                 self._invalidate_output_locked,
-                deadline_s=self._publication_deadline_s,
+                deadline_s=min(self._publication_deadline_s, INVALIDATION_DEADLINE_SEC),
                 operation_name="publication invalidation",
             )
         except (OSError, SafetyPublicationError) as cleanup_error:
