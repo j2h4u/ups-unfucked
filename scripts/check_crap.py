@@ -7,6 +7,7 @@ import argparse
 from pathlib import Path
 
 from coverage import Coverage
+from coverage.exceptions import CoverageException
 from pytest_crap.calculator import FunctionScore, calculate_crap
 
 
@@ -20,16 +21,26 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     coverage = Coverage(data_file=str(args.coverage_file))
-    coverage.load()
     root = Path.cwd().resolve()
     source_root = root / "src"
+    try:
+        coverage.load()
+        data = coverage.get_data()
+        measured = {Path(path).resolve() for path in data.measured_files()}
+        sources = {path.resolve() for path in source_root.rglob("*.py")}
+        missing = sources - measured
+        if not sources or missing or not any(data.lines(str(path)) for path in sources):
+            print(
+                f"CRAP gate failed: missing or empty source coverage ({len(missing)} files missing)"
+            )
+            return 1
+    except CoverageException as exc:
+        print(f"CRAP gate failed: cannot read coverage: {exc}")
+        return 1
     offenders: list[FunctionScore] = []
 
-    for measured in coverage.get_data().measured_files():
-        path = Path(measured).resolve()
-        if path.suffix != ".py" or not path.is_relative_to(source_root):
-            continue
-        covered_lines = set(coverage.get_data().lines(measured) or ())
+    for path in sources:
+        covered_lines = set(data.lines(str(path)) or ())
         offenders.extend(
             score
             for score in calculate_crap(str(path), covered_lines)
