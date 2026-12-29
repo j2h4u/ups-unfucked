@@ -5,12 +5,12 @@ existing host-side configuration. The monitor and the shutdown decision never
 wait for network delivery. The USB watcher must already be installed.
 
 For an outage after readiness, the watcher records the loss and diagnostic
-snapshot immediately, but sends the optional alert only after 15 uninterrupted
+snapshot immediately, but sends the optional alert only after 60 uninterrupted
 seconds of observed unavailability. Recovery cancels it; repeated failures do
 not restart the timer, and each outage gets at most one alert. At cold boot, the
 first fresh publication is allowed 120 seconds from system boot, while the same
-15-second observed-unavailability threshold still applies. A late-starting
-watcher alerts after 15 seconds of observed unavailability.
+60-second observed-unavailability threshold still applies. A late-starting
+watcher alerts after 60 seconds of observed unavailability.
 The watcher continues checking the virtual publication during journal silence,
 so a missing, stale, or synthetic publication also starts an outage. A new
 fresh publication closes it, even if the monitor stopped without logging a loss.

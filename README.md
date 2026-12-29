@@ -80,11 +80,11 @@ unit must be able to read the monitor journal with
 `journalctl -u ups-battery-monitor.service`.
 
 After readiness, a loss is recorded with a diagnostic snapshot immediately;
-the optional alert is sent only after 15 consecutive seconds of observed
+the optional alert is sent only after 60 consecutive seconds of observed
 unavailability. Recovery cancels the alert, repeated failures do not restart
 the timer, and each outage gets at most one alert. The watcher also checks the
 published UPS status for a silent monitor stoppage. If monitoring never starts,
-alert when both 120 seconds from system boot and 15 seconds observed by the
+alert when both 120 seconds from system boot and 60 seconds observed by the
 watcher have elapsed; these periods are not stacked. Shutdown behavior is
 unchanged.
 
