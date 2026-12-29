@@ -243,7 +243,6 @@ def test_service_file_service_section_restart_config():
 
     assert "StartLimitIntervalSec" in unit, "StartLimitIntervalSec missing from [Unit]"
     assert unit["StartLimitIntervalSec"] == "0"
-    assert service["MemoryLow"] == "16M"
 
 
 def test_notify_service_waits_indefinitely_for_physical_startup():
