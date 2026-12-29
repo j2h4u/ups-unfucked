@@ -34,12 +34,12 @@ def test_delay_cancels_and_resets(monkeypatch):
     monkeypatch.setattr(ups_usb_watch, "snapshot", lambda: {})
 
     def lines():
-        yield from timed(monkeypatch, [(0, "UPS_POLL_EDGE=loss"), (14.9, None)])
+        yield from timed(monkeypatch, [(0, "UPS_POLL_EDGE=loss"), (59.9, None)])
         assert events == []
         yield "UPS_POLL_EDGE=recovery"
-        yield from timed(monkeypatch, [(20, "UPS_POLL_EDGE=loss"), (34.9, None)])
+        yield from timed(monkeypatch, [(65, "UPS_POLL_EDGE=loss"), (124.9, None)])
         assert events == ["recovery"]
-        yield from timed(monkeypatch, [(35, None)])
+        yield from timed(monkeypatch, [(125, None)])
 
     ups_usb_watch.watch(lines())
     assert events == ["recovery", "loss"]
@@ -58,9 +58,9 @@ def test_mid_boot_watcher_credits_observed_unready_time(monkeypatch, tmp_path):
         ups_usb_watch.time, "clock_gettime", lambda _: 110 + ups_usb_watch.time.monotonic()
     )
 
-    journal = timed(monkeypatch, [(0, None), (10, None), (14.9, None), (15, None)])
+    journal = timed(monkeypatch, [(0, None), (10, None), (59.9, None), (60, None)])
     ups_usb_watch.watch(ups_usb_watch.monitored_lines(journal))
-    assert events == [("loss", 15)]
+    assert events == [("loss", 60)]
 
 
 def test_slow_snapshot_reads_buffered_recovery_before_tick(monkeypatch):
@@ -73,7 +73,7 @@ def test_slow_snapshot_reads_buffered_recovery_before_tick(monkeypatch):
     monkeypatch.setattr(ups_usb_watch, "observe", events.append)
 
     def snapshot():
-        now[0] = 20
+        now[0] = 61
         return {}
 
     monkeypatch.setattr(ups_usb_watch, "snapshot", snapshot)
@@ -147,10 +147,10 @@ def test_failed_release_retries_and_preserves_next_loss(monkeypatch, capsys):
             monkeypatch,
             [
                 (0, "Safety poll unavailable: a"),
-                (15, None),
-                (16, "Safety poll ready"),
-                (17, "Safety poll unavailable: b"),
-                (32, None),
+                (60, None),
+                (61, "Safety poll ready"),
+                (62, "Safety poll unavailable: b"),
+                (122, None),
             ],
         )
     )
@@ -214,9 +214,9 @@ def test_failed_initial_loss_is_not_retried_on_duplicate_or_idle(monkeypatch, ca
             monkeypatch,
             [
                 (0, "UPS_POLL_EDGE=loss changed"),
-                (14, "UPS_POLL_EDGE=loss changed"),
-                (15, None),
-                (16, None),
+                (59, "UPS_POLL_EDGE=loss changed"),
+                (60, None),
+                (61, None),
             ],
         )
     )
@@ -250,10 +250,10 @@ def test_real_reservation_recovers_after_write_failure(tmp_path, monkeypatch, ca
             monkeypatch,
             [
                 (0, "Safety poll unavailable: a"),
-                (15, None),
-                (16, "Safety poll ready"),
-                (17, "Safety poll unavailable: b"),
-                (32, None),
+                (60, None),
+                (61, "Safety poll ready"),
+                (62, "Safety poll unavailable: b"),
+                (122, None),
             ],
         )
     )
@@ -291,7 +291,7 @@ def test_boot_without_monitoring_alerts_once(monkeypatch, tmp_path, publication)
             (121, "UPS_POLL_EDGE=loss"),
             (122, "UPS_POLL_EDGE=recovery"),
             (123, "UPS_POLL_EDGE=loss"),
-            (138, None),
+            (183, None),
         ],
     )
     ups_usb_watch.watch(ups_usb_watch.monitored_lines(journal))
@@ -313,8 +313,8 @@ def test_late_restarts_deduplicate_until_recovery(monkeypatch, tmp_path, capsys)
         notifications.subprocess, "Popen", lambda command, **_: sent.append(command)
     )
 
-    ups_usb_watch.watch(ups_usb_watch.monitored_lines(timed(monkeypatch, [(0, None), (15, None)])))
-    ups_usb_watch.watch(ups_usb_watch.monitored_lines(timed(monkeypatch, [(0, None), (15, None)])))
+    ups_usb_watch.watch(ups_usb_watch.monitored_lines(timed(monkeypatch, [(0, None), (60, None)])))
+    ups_usb_watch.watch(ups_usb_watch.monitored_lines(timed(monkeypatch, [(0, None), (60, None)])))
     assert len(sent) == 1
     ups_usb_watch.watch(
         ups_usb_watch.monitored_lines(
@@ -322,10 +322,10 @@ def test_late_restarts_deduplicate_until_recovery(monkeypatch, tmp_path, capsys)
                 monkeypatch,
                 [
                     (0, None),
-                    (15, None),
-                    (16, "UPS_POLL_EDGE=recovery"),
-                    (17, "UPS_POLL_EDGE=loss"),
-                    (32, None),
+                    (60, None),
+                    (61, "UPS_POLL_EDGE=recovery"),
+                    (62, "UPS_POLL_EDGE=loss"),
+                    (122, None),
                 ],
             )
         )
@@ -365,7 +365,7 @@ def test_early_loss_after_missed_ready_is_delayed(monkeypatch, tmp_path):
     monkeypatch.setattr(ups_usb_watch, "observe", events.append)
     ups_usb_watch.watch(
         ups_usb_watch.monitored_lines(
-            timed(monkeypatch, [(0, None), (1, "UPS_POLL_EDGE=loss"), (16, None)])
+            timed(monkeypatch, [(0, None), (1, "UPS_POLL_EDGE=loss"), (61, None)])
         )
     )
     assert events == ["recovery", "loss"]
@@ -388,12 +388,12 @@ def test_silent_loss_recovery_and_next_incident(monkeypatch, tmp_path, capsys, b
         [
             (0, None),
             (1, None),
-            (15, None),
-            (16, None),
-            (17, None),
-            (18, None),
-            (19, None),
-            (34, None),
+            (60, None),
+            (61, None),
+            (62, None),
+            (63, None),
+            (64, None),
+            (124, None),
         ],
     )
     ups_usb_watch.watch(ups_usb_watch.monitored_lines(journal))
@@ -412,12 +412,12 @@ def test_journal_loss_requires_new_publication_for_recovery(monkeypatch, tmp_pat
     monkeypatch.setattr(ups_usb_watch, "observe", events.append)
 
     def journal():
-        yield from timed(monkeypatch, [(0, None), (1, "UPS_POLL_EDGE=loss"), (16, None)])
+        yield from timed(monkeypatch, [(0, None), (1, "UPS_POLL_EDGE=loss"), (61, None)])
         assert events == ["recovery", "loss"]
         replacement = tmp_path / "replacement"
         replacement.write_text("ups.safety.freshness: fresh\n")
         replacement.replace(path)
-        yield from timed(monkeypatch, [(17, None), (18, None)])
+        yield from timed(monkeypatch, [(62, None), (63, None)])
 
     ups_usb_watch.watch(ups_usb_watch.monitored_lines(journal()))
     assert events == ["recovery", "loss", "recovery"]

@@ -21,7 +21,7 @@ else:
     from ups_usb_snapshot import snapshot
 
 STARTUP_GRACE_S = 120
-LOSS_DELAY_S = 15
+LOSS_DELAY_S = 60
 
 
 class BootLoss(NamedTuple):
