@@ -6,10 +6,12 @@ compact and honest.
 
 ## Product contract
 
-- One daemon polls the physical NUT UPS once per second.
-- Each successful poll publishes the safety state before optional storage, history, and feedback work. `upsmon`
-  remains responsible for host shutdown; this daemon sends no power or shutdown commands and may
-  send only the guarded quick self-test command described below.
+- One daemon polls the physical NUT UPS once per second. Temporary stalls in archive storage,
+  virtual UPS publication, or latch checkpointing do not stop physical reads or admission to the
+  bounded in-memory archive queue. Only the latest pending safety state is eligible for
+  publication; admitted archive jobs are processed in order.
+- `upsmon` remains responsible for host shutdown. This daemon sends no power or shutdown commands
+  and may send only the guarded quick self-test command described below.
 - A single append-only file, `~/.local/state/ups-battery-monitor/telemetry.jsonl`, records
   raw physical samples for blackouts, tests, and recharge. Samples include up to 120 seconds of
   pre-event and post-event context where available; missing values stay missing.
@@ -47,8 +49,9 @@ compact and honest.
   use the last modeled runtime: the wait is one quarter of runtime above the configured shutdown
   reserve, capped by the gap between that reserve and the two-minute hard floor (180 seconds with
   the default five-minute reserve), but never less than 30 seconds, even near the threshold.
-  Missing, unreliable, partial, or charging readings use the normal 30-second fallback. Time is measured from the last
-  successful publication; repeated errors do not restart it. A synthetic critical status is a
+  Missing, unreliable, partial, or charging readings use the normal 30-second fallback. Time is
+  measured from the observation behind the last successful publication; repeated errors do not
+  restart it. A synthetic critical status is a
   telemetry-loss fail-safe, not a physical battery-state reading. Existing modeled low-battery
   output is preserved immediately. A cold start without a previous publication waits at least
   30 seconds without inventing a low-battery reading. Raw firmware `LB` is observed separately; it is not the modeled threshold.

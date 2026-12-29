@@ -9,6 +9,7 @@ from pathlib import Path
 from src.monitor import MonitorDaemon, RuntimeDependencies
 from src.monitor_config import Config
 from src.runtime_repository import RuntimeRepository
+from tests.monitor_steps import poll_once
 from tests.repository_wait import wait_idle
 from tests.test_runtime_cutover import _Model, _observation, _Publisher, _Telemetry
 
@@ -49,15 +50,15 @@ def test_attempt_directory_sync_failure_reloads_history_before_retry(tmp_path: P
     daemon.start()
     try:
         assert wait_idle(repository, 2)
-        daemon.poll_once()
+        poll_once(daemon)
         assert wait_idle(repository, 2)
-        daemon.poll_once()
+        poll_once(daemon)
         assert wait_idle(repository, 2)
         deadline = time.monotonic() + 2
         while not repository.learning_allowed and time.monotonic() < deadline:
             time.sleep(0.01)
         assert repository.learning_allowed
-        daemon.poll_once()
+        poll_once(daemon)
         assert wait_idle(repository, 2)
     finally:
         daemon.shutdown()

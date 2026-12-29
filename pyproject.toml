@@ -136,7 +136,7 @@ forbidden_modules = [
     "src.adapters.telemetry_jsonl",
 ]
 [tool.pyright]
-include = ["src", "scripts"]
+include = ["src", "scripts", "tests/typecheck"]
 pythonVersion = "3.13"
 typeCheckingMode = "basic"
 

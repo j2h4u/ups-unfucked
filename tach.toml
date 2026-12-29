@@ -20,9 +20,15 @@ depends_on = [
     "src.monitor_config",
     "src.nut_client",
     "src.runtime_repository",
+    "src.sampler_handoff",
     "src.self_test_dispatch",
     "src.virtual_ups_exporter",
 ]
+layer = "composition"
+
+[[modules]]
+path = "src.sampler_handoff"
+depends_on = ["src.application", "src.domain"]
 layer = "composition"
 
 [[modules]]

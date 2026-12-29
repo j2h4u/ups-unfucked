@@ -8,13 +8,14 @@ import time
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from types import SimpleNamespace
 
 import pytest
 
 from scripts import ups_rtc_watch as rtc
 from src.adapters.atomic_cleanup import cleanup_atomic_publication
+from src.application.episode_tracker import _sample
 from src.application.publication_freshness import (
     PublicationFreshnessState,
     PublicationFreshnessTracker,
@@ -101,6 +102,53 @@ def test_recharge_eta_full_reading_ends_previous_cycle() -> None:
     estimator = RechargeEtaEstimator(started.wall_time_utc, started.battery_pct)
     assert estimator.estimate_seconds(_observation("OL CHRG", battery_pct=100.0)) is None
     assert estimator.estimate_seconds(_observation("OL CHRG", battery_pct=95.0)) is None
+
+
+def test_superseded_poll_interruption_resets_recharge_without_writing(tmp_path: Path) -> None:
+    started = _observation("OL CHRG", battery_pct=30.0)
+    output = tmp_path / "ups.dev"
+    exporter = VirtualUpsExporter(virtual_ups_path=output, recharge_start=started)
+    snapshot = _snapshot()
+    calculation = calculate_safety(
+        inputs=SafetyInputs(13.3, 20.0, BlackoutKind.ONLINE, 5), snapshot=snapshot
+    )
+    current = replace(
+        _observation("OL CHRG", battery_pct=34.0),
+        wall_time_utc=started.wall_time_utc + timedelta(minutes=12),
+    )
+    context = PollPublicationContext(current, snapshot, calculation, 1.0)
+    exporter.publish(context)
+    before = output.read_text()
+    assert "battery.recharge.runtime: 11880\n" in before
+    exporter.note_poll_interruption(_observation("OB"))
+    assert output.read_text() == before
+    exporter.publish(context)
+    assert "battery.recharge.runtime: 0\n" in output.read_text()
+
+
+def test_coalesced_recharge_boundary_starts_new_estimate(tmp_path: Path) -> None:
+    start = _observation("OL CHRG", battery_pct=30.0)
+    output = tmp_path / "ups.dev"
+    exporter = VirtualUpsExporter(virtual_ups_path=output, recharge_start=start)
+    snapshot = _snapshot()
+    calculation = calculate_safety(
+        inputs=SafetyInputs(13.3, 20.0, BlackoutKind.ONLINE, 5), snapshot=snapshot
+    )
+    charged = replace(
+        start, wall_time_utc=start.wall_time_utc + timedelta(minutes=12), battery_pct=34.0
+    )
+    exporter.publish(PollPublicationContext(charged, snapshot, calculation, 1.0))
+    before = output.read_text()
+    assert "battery.recharge.runtime: 11880\n" in before
+    exporter.note_recharge_boundary()
+    assert output.read_text() == before
+    exporter.publish(PollPublicationContext(charged, snapshot, calculation, 1.0))
+    assert "battery.recharge.runtime: 0\n" in output.read_text()
+    growth = replace(
+        charged, wall_time_utc=charged.wall_time_utc + timedelta(minutes=2), battery_pct=36.0
+    )
+    exporter.publish(PollPublicationContext(growth, snapshot, calculation, 1.0))
+    assert "battery.recharge.runtime: 3840\n" in output.read_text()
 
 
 @pytest.mark.parametrize(("failure_age", "expected_eta"), [(1.0, "11880"), (30.0, "0")])
@@ -697,6 +745,151 @@ def test_failed_fail_safe_invalidates_old_output(tmp_path: Path, monkeypatch) ->
         exporter.handle_poll_failure(OSError("NUT unavailable"))
     assert not (tmp_path / "ups.dev").exists()
     assert not exporter.watchdog_healthy
+
+
+def test_storage_diagnostics_progress_while_publication_is_blocked(
+    tmp_path: Path, monkeypatch
+) -> None:
+    exporter = VirtualUpsExporter(virtual_ups_path=tmp_path / "ups.dev")
+    entered = Event()
+    updated = Event()
+    original = _atomic_write_text
+
+    def blocked_write(*args, **kwargs):
+        entered.set()
+        assert updated.wait(2)
+        original(*args, **kwargs)
+
+    def update_diagnostics():
+        assert entered.wait(2)
+        exporter.record_channel_error("storage", "queue overflow")
+        exporter.record_channel_error("poll", "poll failure")
+        exporter.clear_channel_error("poll")
+        updated.set()
+
+    monkeypatch.setattr("src.virtual_ups_exporter._atomic_write_text", blocked_write)
+    worker = Thread(target=update_diagnostics)
+    worker.start()
+    try:
+        _publish_online(exporter)
+    finally:
+        worker.join(3)
+    assert not worker.is_alive()
+    assert exporter.freshness().reason == "queue overflow"
+
+
+def test_recharge_restore_progresses_while_publication_is_blocked(
+    tmp_path: Path, monkeypatch
+) -> None:
+    output = tmp_path / "ups.dev"
+    exporter = VirtualUpsExporter(virtual_ups_path=output)
+    entered = Event()
+    restored = Event()
+    start = _observation("OL CHRG", battery_pct=30.0)
+    last = replace(start, wall_time_utc=start.wall_time_utc + timedelta(seconds=9))
+    live = replace(
+        start, wall_time_utc=start.wall_time_utc + timedelta(seconds=10), battery_pct=34.0
+    )
+    snapshot = _snapshot()
+    calculation = calculate_safety(
+        inputs=SafetyInputs(13.3, 20.0, BlackoutKind.ONLINE, 5), snapshot=snapshot
+    )
+    original = _atomic_write_text
+
+    def blocked_write(*args, **kwargs):
+        entered.set()
+        assert restored.wait(2)
+        original(*args, **kwargs)
+
+    def restore():
+        assert entered.wait(2)
+        exporter.restore_recharge_start(_sample(start), _sample(last))
+        restored.set()
+
+    monkeypatch.setattr("src.virtual_ups_exporter._atomic_write_text", blocked_write)
+    worker = Thread(target=restore)
+    worker.start()
+    try:
+        exporter.publish(PollPublicationContext(live, snapshot, calculation, 1.0))
+    finally:
+        worker.join(3)
+    assert not worker.is_alive()
+    next_live = replace(live, wall_time_utc=live.wall_time_utc + timedelta(seconds=1))
+    exporter.publish(PollPublicationContext(next_live, snapshot, calculation, 1.0))
+    assert "battery.recharge.runtime: 182\n" in output.read_text()
+
+
+@pytest.mark.parametrize("expire_at", ["before_replace", "after_replace"])
+def test_observation_expiring_during_write_is_fatal(
+    tmp_path: Path, monkeypatch, expire_at: str
+) -> None:
+    now = [0.0]
+    output = tmp_path / "ups.dev"
+    exporter = VirtualUpsExporter(virtual_ups_path=output, monotonic_clock=lambda: now[0])
+    observation = _observation(battery_pct=73.0)
+    snapshot = _snapshot()
+    calculation = calculate_safety(
+        inputs=SafetyInputs(13.3, 20.0, BlackoutKind.ONLINE, 5), snapshot=snapshot
+    )
+    original = os.fdatasync if expire_at == "before_replace" else os.fsync
+
+    def delayed_sync(fd):
+        original(fd)
+        now[0] = 30.0
+
+    monkeypatch.setattr(os, "fdatasync" if expire_at == "before_replace" else "fsync", delayed_sync)
+    with pytest.raises(SafetyPublicationError, match="observation expired"):
+        exporter.publish(
+            PollPublicationContext(
+                observation, snapshot, calculation, 1.0, observed_at_monotonic=0.0
+            )
+        )
+    assert not output.exists()
+    assert not exporter.watchdog_healthy
+
+
+def test_observation_time_controls_age_after_successful_write(tmp_path: Path) -> None:
+    now = [10.0]
+    exporter = VirtualUpsExporter(
+        virtual_ups_path=tmp_path / "ups.dev", monotonic_clock=lambda: now[0]
+    )
+    observation = _observation(battery_pct=73.0)
+    snapshot = _snapshot()
+    calculation = calculate_safety(
+        inputs=SafetyInputs(13.3, 20.0, BlackoutKind.ONLINE, 5), snapshot=snapshot
+    )
+    exporter.publish(
+        PollPublicationContext(observation, snapshot, calculation, 1.0, observed_at_monotonic=0.0)
+    )
+    assert exporter.freshness().age_s == 10.0
+    now[0] = 30.0
+    assert exporter.freshness().state == PublicationFreshnessState.STALE_FAILED
+
+
+@pytest.mark.parametrize("synthetic", [False, True])
+def test_fatal_hook_runs_before_invalidation(tmp_path: Path, monkeypatch, synthetic: bool) -> None:
+    now = [0.0]
+    output = tmp_path / "ups.dev"
+    calls = []
+    exporter = VirtualUpsExporter(
+        virtual_ups_path=output,
+        monotonic_clock=lambda: now[0],
+    )
+    exporter.set_fatal_callback(lambda: calls.append(("fatal", output.exists())))
+    _publish_online(exporter)
+    now[0] = 30.0
+
+    def fail_write(*_args, **_kwargs):
+        raise OSError("EIO")
+
+    monkeypatch.setattr("src.virtual_ups_exporter._atomic_write_text", fail_write)
+    with pytest.raises(SafetyPublicationError):
+        if synthetic:
+            exporter.handle_poll_failure(OSError("NUT down"))
+        else:
+            _publish_online(exporter)
+    assert calls == [("fatal", True)]
+    assert not output.exists()
 
 
 def test_default_publication_and_invalidation_deadlines(tmp_path: Path, monkeypatch) -> None:

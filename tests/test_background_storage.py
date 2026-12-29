@@ -82,6 +82,62 @@ def test_full_queue_reports_gap_and_drains_in_order(tmp_path, monkeypatch) -> No
     ]
 
 
+def test_rejected_first_outage_preserves_pre_outage_rows(tmp_path, monkeypatch) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    seen: list[str] = []
+    errors, close = Mock(), Mock()
+
+    def persist(_writer, update) -> None:
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(10)
+        seen.extend(row.timestamp for row in update.rows)
+
+    monkeypatch.setattr(TelemetryJsonlWriter, "persist_rows", persist)
+    worker = _repository(tmp_path, on_error=errors, close=close)
+    worker.start()
+    try:
+        _wait_ready(worker)
+        worker.observe(_observation("OL", 90.0), BlackoutKind.ONLINE, 0, True)
+        assert entered.wait(2)
+        for index in range(1, 3601):
+            worker.observe(
+                _observation("OL", 90.0, wall_offset_sec=index), BlackoutKind.ONLINE, index, True
+            )
+        worker.observe(
+            _observation("OB DISCHRG", 90.0, wall_offset_sec=3601),
+            BlackoutKind.BLACKOUT_REAL,
+            3601,
+            True,
+        )
+        assert worker.skipped == 1
+        release.set()
+        deadline = time.monotonic() + 2
+        while worker._queue.full() and time.monotonic() < deadline:
+            time.sleep(0.001)
+        assert not worker._queue.full()
+        worker.observe(
+            _observation("OB DISCHRG", 90.0, wall_offset_sec=3602),
+            BlackoutKind.BLACKOUT_REAL,
+            3602,
+            True,
+        )
+    finally:
+        release.set()
+        worker.stop()
+
+    assert seen[-4:] == [
+        "2026-08-22T00:59:58Z",
+        "2026-08-22T00:59:59Z",
+        "2026-08-22T01:00:00Z",
+        "2026-08-22T01:00:02Z",
+    ]
+    assert "2026-08-22T01:00:01Z" not in seen
+    assert "storage queue full" in errors.call_args_list[0].args[0]
+    close.assert_called_once()
+
+
 def test_worker_exception_disables_learning_and_retries_in_order(tmp_path, monkeypatch) -> None:
     failed = threading.Event()
     completed = threading.Event()

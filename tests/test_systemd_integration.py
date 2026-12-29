@@ -55,9 +55,10 @@ def test_service_notifier_delivers_to_unix_socket(tmp_path):
                 interpreter,
                 "-c",
                 "from types import SimpleNamespace; from src.monitor import MonitorDaemon, sd_notify; "
-                "d = MonitorDaemon.__new__(MonitorDaemon); d._running = True; "
+                "d = MonitorDaemon.__new__(MonitorDaemon); d._running = True; d._stop_requested = False; "
                 "d._notifier = sd_notify; d._publisher = SimpleNamespace(watchdog_healthy=True); "
-                "assert d._notify_iteration(True, False)",
+                "assert d._notify_iteration(True, False); d._stop_requested = True; "
+                "assert not d._notify_iteration(True, False)",
             ],
             env={**env, "NOTIFY_SOCKET": address},
             capture_output=True,
@@ -71,7 +72,7 @@ def test_service_notifier_delivers_to_unix_socket(tmp_path):
                 interpreter,
                 "-c",
                 "from types import SimpleNamespace; from src.monitor import MonitorDaemon, sd_notify; "
-                "d = MonitorDaemon.__new__(MonitorDaemon); d._running = True; "
+                "d = MonitorDaemon.__new__(MonitorDaemon); d._running = True; d._stop_requested = False; "
                 "d._notifier = sd_notify; d._publisher = SimpleNamespace(watchdog_healthy=True); "
                 "assert not d._notify_iteration(False, False)",
             ],
@@ -97,7 +98,7 @@ def test_missing_systemd_binding_does_not_claim_readiness(tmp_path):
                 "-c",
                 'import sys; sys.modules["systemd"] = None; '
                 "from types import SimpleNamespace; from src.monitor import MonitorDaemon, sd_notify; "
-                "d = MonitorDaemon.__new__(MonitorDaemon); d._running = True; "
+                "d = MonitorDaemon.__new__(MonitorDaemon); d._running = True; d._stop_requested = False; "
                 "d._notifier = sd_notify; d._publisher = SimpleNamespace(watchdog_healthy=True); "
                 "assert not d._notify_iteration(True, False)",
             ],

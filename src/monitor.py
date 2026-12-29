@@ -6,10 +6,10 @@ import math
 import signal
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, assert_never
 
 from src.adapters.model_owner import ModelOwner
 from src.adapters.nut_self_test import run_quick_self_test as _run_quick_self_test
@@ -17,7 +17,20 @@ from src.adapters.nut_self_test import supports_endpoint
 from src.adapters.nut_telemetry import NutTelemetry
 from src.application.model_port import ModelSnapshotPort
 from src.application.ports import PhysicalTelemetryPort
-from src.application.publication_freshness import telemetry_loss_grace_s
+from src.application.publication_freshness import (
+    MIN_TELEMETRY_LOSS_GRACE_S,
+    publication_grace_s,
+    telemetry_loss_grace_s,
+)
+from src.application.publication_gate import (
+    AwaitingPublication,
+    ConfirmedPublication,
+    New,
+    PublicationGate,
+    Stopped,
+    allows,
+    confirm,
+)
 from src.application.runtime_errors import RuntimeErrorBoundary
 from src.application.safety import (
     RawLowConfirmation,
@@ -28,6 +41,7 @@ from src.application.safety import (
     conservative_safety_kind,
 )
 from src.application.self_test_attribution import SelfTestAttribution
+from src.domain.recharge import recharge_eligible
 from src.domain.values import (
     BlackoutKind,
     FrozenModelSnapshot,
@@ -38,6 +52,15 @@ from src.latch_storage import LatchCheckpoint
 from src.monitor_config import Config, ConfigError, configure_logging
 from src.nut_client import NUTClient
 from src.runtime_repository import RuntimeRepository as MemoryRepository
+from src.sampler_handoff import Acquisition as _Acquisition
+from src.sampler_handoff import Invalid as _Invalid
+from src.sampler_handoff import (
+    InvalidObservationBoundary,
+    SamplerHandoff,
+    normalize_invalid,
+)
+from src.sampler_handoff import Missing as _Missing
+from src.sampler_handoff import Valid as _Valid
 from src.self_test_dispatch import SelfTestDispatch, record_due_self_test
 from src.virtual_ups_exporter import (
     PollPublicationContext,
@@ -56,23 +79,6 @@ except ImportError:
 logger = logging.getLogger("ups-battery-monitor")
 
 
-class InvalidObservationBoundary(RuntimeErrorBoundary):
-    """A physical outage was observed but cannot enter the safety calculation."""
-
-    def __init__(
-        self,
-        error: RuntimeErrorBoundary,
-        *,
-        observation: PhysicalObservation,
-        snapshot: FrozenModelSnapshot,
-        physical_kind: BlackoutKind,
-    ) -> None:
-        super().__init__(str(error))
-        self.observation = observation
-        self.snapshot = snapshot
-        self.physical_kind = physical_kind
-
-
 class PollPublisher(Protocol):
     def publish(self, context: PollPublicationContext) -> SafetyPublication: ...
 
@@ -81,6 +87,10 @@ class PollPublisher(Protocol):
     def clear_channel_error(self, channel: str) -> None: ...
 
     def invalidate_output(self) -> None: ...
+
+    def note_poll_interruption(self, observation: PhysicalObservation | None = None) -> None: ...
+
+    def note_recharge_boundary(self) -> None: ...
 
     def handle_poll_failure(
         self,
@@ -168,6 +178,15 @@ class MonitorDaemon:
         self._attribution = SelfTestAttribution()
         self._self_test_dispatch = SelfTestDispatch(self._monotonic_clock)
         self._poll_generation = 0
+        self._gate: PublicationGate = New()
+        self._stop_requested = False
+        self._sampler = SamplerHandoff(
+            self._acquire,
+            lambda: bool(self._running and not self._stop_requested),
+            (lambda: self._monotonic_clock(), lambda delay: self._sleeper(delay)),
+            float(config.polling_interval),
+            self._self_test_dispatch.lock,
+        )
 
     def start(self) -> None:
         if self._running is not None:
@@ -175,13 +194,19 @@ class MonitorDaemon:
         self._running = True
         self._repository.start()
 
-    def poll_once(self) -> PollResult:
-        """Read, calculate, publish safety, then append raw telemetry."""
+    def _acquire(self) -> _Acquisition:
         started = self._monotonic_clock()
         with self._self_test_dispatch.lock:
             self._poll_generation += 1
-        observation = self._telemetry.read()
-        snapshot = self._model.current_snapshot()
+            generation = self._poll_generation
+            if not isinstance(self._gate, Stopped):
+                self._gate = New()
+        try:
+            observation = self._telemetry.read()
+        except (OSError, ConnectionError, TimeoutError, ValueError, RuntimeErrorBoundary) as error:
+            self._reset_acquisition()
+            return _Missing(generation, error)
+        observed_at = self._monotonic_clock()
         self._collect_self_test_result()
         physical_kind = self._classify_physical_observation(observation)
         if physical_kind != BlackoutKind.ONLINE:
@@ -189,17 +214,41 @@ class MonitorDaemon:
         try:
             _validate_observation(observation)
         except RuntimeErrorBoundary as error:
-            raise InvalidObservationBoundary(
+            invalid = InvalidObservationBoundary(
                 error,
                 observation=observation,
-                snapshot=snapshot,
                 physical_kind=physical_kind,
-            ) from error
+            )
+            self._reset_acquisition()
+            self._retain_invalid_observation(invalid, generation)
+            return _Invalid(generation, invalid)
         if (
             physical_kind == BlackoutKind.ONLINE
             and self._first_valid_observation_monotonic_ns is None
         ):
             self._first_valid_observation_monotonic_ns = observation.monotonic_ns
+        with self._self_test_dispatch.lock:
+            if not isinstance(self._gate, Stopped):
+                self._gate = AwaitingPublication(generation)
+        self._retain_observation(observation, physical_kind, generation=generation)
+        try:
+            snapshot = self._model.current_snapshot()
+            return self._calculate(
+                generation, observation, snapshot, physical_kind, (started, observed_at)
+            )
+        except (OSError, ConnectionError, TimeoutError, ValueError, RuntimeErrorBoundary) as error:
+            self._reset_acquisition()
+            return _Missing(generation, error)
+
+    def _calculate(
+        self,
+        generation: int,
+        observation: PhysicalObservation,
+        snapshot: FrozenModelSnapshot,
+        physical_kind: BlackoutKind,
+        timing: tuple[float, float],
+    ) -> _Valid:
+        started, observed_at = timing
         voltage = observation.battery_voltage_v
         load = observation.load_percent
         assert voltage is not None and load is not None
@@ -225,21 +274,25 @@ class MonitorDaemon:
             snapshot=snapshot,
         )
         confirmation_time = (
-            self._monotonic_clock()
-            if raw.next_latch.virtual_lb and not self._latch.virtual_lb
-            else 0.0
+            observed_at if raw.next_latch.virtual_lb and not self._latch.virtual_lb else 0.0
         )
         selected = self._raw_low.select(calculation, raw, self._latch, confirmation_time)
         if selected is raw and selected is not calculation:
             logger.warning("Sustained raw reserve crossed the safety threshold")
         calculation = selected
+        self._latch = calculation.next_latch
         context = PollPublicationContext(
             observation=observation,
             snapshot=snapshot,
             calculation=calculation,
             poll_latency_ms=max(0.0, (self._monotonic_clock() - started) * 1000.0),
             shutdown_threshold_minutes=self.config.shutdown_minutes,
+            observed_at_monotonic=observed_at,
         )
+        return _Valid(generation, context)
+
+    def _publish(self, item: _Valid) -> PollResult:
+        context = item.context
         publication = self._publisher.publish(context)
         self._publisher.clear_channel_error("poll")
         if self._poll_unavailable is not False:
@@ -249,15 +302,65 @@ class MonitorDaemon:
             )
             self._poll_unavailable = False
 
-        self._latch = calculation.next_latch
-        self._checkpoint.save_if_changed(self._latch)
-        self._retain_observation(observation, physical_kind)
-        return PollResult(observation, snapshot, calculation, publication)
+        expiry = self._publication_expiry(context)
+        with self._self_test_dispatch.lock:
+            state = self._gate
+            if (
+                not self._stop_requested
+                and isinstance(state, AwaitingPublication)
+                and state.generation == item.generation
+            ):
+                self._gate = confirm(state, expiry)
+        if not self._stop_requested:
+            self._checkpoint.save_if_changed(context.calculation.next_latch)
+        return PollResult(context.observation, context.snapshot, context.calculation, publication)
+
+    def _publication_expiry(self, context: PollPublicationContext) -> float:
+        grace = max(
+            MIN_TELEMETRY_LOSS_GRACE_S,
+            publication_grace_s(
+                context,
+                telemetry_loss_grace_s(
+                    shutdown_minutes=self.config.shutdown_minutes,
+                    nut_timeout_s=self.config.nut_timeout,
+                    polling_interval_s=self.config.polling_interval,
+                ),
+            ),
+        )
+        observed = context.observed_at_monotonic
+        assert observed is not None
+        return observed + grace
+
+    def _confirmed(self, generation: int) -> bool:
+        with self._self_test_dispatch.lock:
+            state = self._gate
+            return (
+                not self._stop_requested
+                and isinstance(state, ConfirmedPublication)
+                and allows(state, generation, self._monotonic_clock())
+            )
+
+    def _reset_acquisition(self) -> None:
+        with self._self_test_dispatch.lock:
+            if not isinstance(self._gate, Stopped):
+                self._gate = New()
+        self._self_test_dispatch.revoke()
+        self._attribution.discontinuity()
+        self._raw_low.reset()
+        self._first_valid_observation_monotonic_ns = None
 
     def _retain_observation(
-        self, observation: PhysicalObservation, physical_kind: BlackoutKind, *, valid: bool = True
+        self,
+        observation: PhysicalObservation,
+        physical_kind: BlackoutKind,
+        *,
+        valid: bool = True,
+        generation: int | None = None,
     ) -> None:
-        self._repository.observe(observation, physical_kind, self._poll_generation, valid)
+        if not self._stop_requested:
+            self._repository.observe(
+                observation, physical_kind, generation or self._poll_generation, valid
+            )
 
     def _maybe_run_quick_self_test(
         self,
@@ -266,12 +369,25 @@ class MonitorDaemon:
         generation: int,
         valid: bool,
         activity: tuple[datetime | None, Callable[[datetime], None]],
-    ) -> None:
+    ) -> bool:
         """Try the quick test at most once per UTC day, without touching safety."""
+        with self._self_test_dispatch.lock:
+            state = self._gate
+            if (
+                isinstance(state, AwaitingPublication)
+                and state.generation == generation
+                and self._running
+                and not self._stop_requested
+            ):
+                return False
+        if (
+            not self._self_test_allowed(generation)
+            or not valid
+            or physical_kind != BlackoutKind.ONLINE
+        ):
+            return True
         latest_activity, record_attempt = activity
         now = _utc(observation.wall_time_utc)
-        if not valid or physical_kind != BlackoutKind.ONLINE:
-            return
         check_date = now.date()
         if (
             not self._self_test_horizon_elapsed(observation)
@@ -279,7 +395,7 @@ class MonitorDaemon:
             or observation.battery_pct != 100.0
             or self._last_self_test_check_date == check_date
         ):
-            return
+            return True
         due = record_due_self_test(
             supports_endpoint(self.config.ups_name, self.config.nut_host, self.config.nut_port),
             now,
@@ -288,17 +404,16 @@ class MonitorDaemon:
             lambda: self._self_test_allowed(generation),
         )
         if not self._self_test_allowed(generation):
-            return
+            return True
         self._last_self_test_check_date = check_date
-        if not due:
-            return
-        if not self._self_test_allowed(generation):
-            return
+        if not due or not self._self_test_allowed(generation):
+            return True
         self._self_test_dispatch.start(
             lambda: _run_quick_self_test(
                 lambda: self._self_test_dispatch.admit(lambda: self._self_test_allowed(generation))
             ),
         )
+        return True
 
     def _collect_self_test_result(self) -> None:
         completed = self._self_test_dispatch.collect()
@@ -308,7 +423,9 @@ class MonitorDaemon:
     def _self_test_allowed(self, generation: int) -> bool:
         return (
             self._running is True
+            and not self._stop_requested
             and generation == self._poll_generation
+            and self._confirmed(generation)
             and self._repository.learning_allowed
         )
 
@@ -330,14 +447,8 @@ class MonitorDaemon:
         primary: BaseException | None = None
         try:
             self.start()
-            next_deadline = self._monotonic_clock()
-            ready_sent = False
-            while self._running:
-                keep_running, published = self._run_poll_iteration()
-                if not keep_running:
-                    break
-                ready_sent = self._notify_iteration(published, ready_sent)
-                next_deadline = self._wait_for_next_poll(next_deadline)
+            self._sampler.start()
+            self._publication_loop()
         except BaseException as error:
             primary = error
             raise
@@ -349,45 +460,87 @@ class MonitorDaemon:
                     raise
                 primary.add_note(f"Shutdown cleanup failed: {cleanup_error}")
 
+    def _publication_loop(self) -> None:
+        ready_sent = False
+        while self._running and not self._stop_requested:
+            self._sampler.wait()
+            if self._stop_requested or not self._running:
+                break
+            item, interrupted, observation, recharge_boundary = self._sampler.take()
+            if item is None:
+                continue
+            if recharge_boundary:
+                self._publisher.note_recharge_boundary()
+            if interrupted and (isinstance(item, _Valid) or observation is not None):
+                self._publisher.note_poll_interruption(observation)
+            keep_running, published = self._process_acquisition(item)
+            if not keep_running:
+                break
+            with self._self_test_dispatch.lock:
+                current = self._sampler.pending is None
+            if published or (current and not isinstance(item, _Valid)):
+                ready_sent = self._notify_iteration(published, ready_sent)
+
     def _notify_iteration(self, published: bool, ready_sent: bool) -> bool:
-        if self._running and published and not ready_sent:
+        if self._running and not self._stop_requested and published and not ready_sent:
             ready_sent = bool(self._notifier("READY=1"))
-        if self._running and self._publisher.watchdog_healthy:
+        if self._running and not self._stop_requested and self._publisher.watchdog_healthy:
             self._notifier("WATCHDOG=1")
         return ready_sent
 
-    def _wait_for_next_poll(self, next_deadline: float) -> float:
-        next_deadline += float(self.config.polling_interval)
-        now = self._monotonic_clock()
-        if next_deadline <= now:
-            return now
-        self._sleeper(next_deadline - now)
-        return next_deadline
+    def _process_acquisition(self, item: _Acquisition) -> tuple[bool, bool]:
+        with self._self_test_dispatch.lock:
+            pending = self._sampler.pending
+            if self._stop_requested:
+                return True, False
+            superseded = (
+                pending is not None
+                and pending.generation > item.generation
+                and (not isinstance(item, _Invalid) or isinstance(pending, _Valid))
+            )
+        if superseded:
+            self._note_superseded(item)
+            return True, False
+        if isinstance(item, _Valid):
+            try:
+                self._publish(item)
+                return True, (
+                    not self._stop_requested
+                    and self._monotonic_clock() < self._publication_expiry(item.context)
+                    and self._publisher.watchdog_healthy
+                )
+            except SafetyPublicationError as exc:
+                self._handle_publication_failure(exc)
+                raise
+            except (
+                OSError,
+                ConnectionError,
+                TimeoutError,
+                ValueError,
+                RuntimeErrorBoundary,
+            ) as exc:
+                return self._handle_poll_failure(exc)
+        if isinstance(item, _Invalid):
+            return self._handle_poll_failure(item.error)
+        if isinstance(item, _Missing):
+            if isinstance(
+                item.error,
+                (OSError, ConnectionError, TimeoutError, ValueError, RuntimeErrorBoundary),
+            ):
+                return self._handle_poll_failure(item.error)
+            raise item.error
+        assert_never(item)
 
-    def _run_poll_iteration(self) -> tuple[bool, bool]:
-        try:
-            self.poll_once()
-        except InvalidObservationBoundary as exc:
-            return self._handle_invalid_observation(exc)
-        except SafetyPublicationError as exc:
-            self._handle_publication_failure(exc)
-            raise
-        except (
-            OSError,
-            ConnectionError,
-            TimeoutError,
-            ValueError,
-            RuntimeErrorBoundary,
-        ) as exc:
-            return self._handle_poll_failure(exc)
-        return True, True
+    def _note_superseded(self, item: _Acquisition) -> None:
+        if isinstance(item, _Valid) and not recharge_eligible(item.context.observation):
+            self._publisher.note_recharge_boundary()
+        elif isinstance(item, (_Invalid, _Missing)):
+            self._publisher.note_poll_interruption(
+                item.error.observation if isinstance(item, _Invalid) else None
+            )
 
     def _handle_poll_failure(self, error: BaseException) -> tuple[bool, bool]:
-        self._self_test_dispatch.revoke()
-        self._attribution.discontinuity()
         self._poll_unavailable = True
-        self._raw_low.reset()
-        self._first_valid_observation_monotonic_ns = None
         self._publisher.record_channel_error("poll", error)
         logger.warning(
             "UPS_POLL_EDGE=loss Safety poll unavailable: %s",
@@ -408,39 +561,11 @@ class MonitorDaemon:
             raise
         return True, False
 
-    def _handle_invalid_observation(
-        self,
-        error: InvalidObservationBoundary,
-    ) -> tuple[bool, bool]:
-        """Run fail-safe freshness handling before retaining a physical outage."""
-        try:
-            result = self._handle_poll_failure(error)
-        except BaseException as primary:
-            try:
-                self._retain_invalid_observation(error)
-            except BaseException as retention_error:
-                primary.add_note(f"Invalid observation retention failed: {retention_error}")
-            raise
-        self._retain_invalid_observation(error)
-        return result
-
-    def _retain_invalid_observation(self, error: InvalidObservationBoundary) -> None:
-        observation = error.observation
-        voltage = observation.battery_voltage_v
-        load = observation.load_percent
-        observation = replace(
-            observation,
-            battery_voltage_v=voltage
-            if voltage is not None and math.isfinite(voltage) and voltage > 0
-            else None,
-            load_percent=load
-            if load is not None and math.isfinite(load) and 0 <= load <= 100
-            else None,
-        )
-        kind = error.physical_kind
-        if kind == BlackoutKind.BLACKOUT_TEST:
-            kind = BlackoutKind.BLACKOUT_REAL
-        self._retain_observation(observation, kind, valid=False)
+    def _retain_invalid_observation(
+        self, error: InvalidObservationBoundary, generation: int
+    ) -> None:
+        observation, kind = normalize_invalid(error)
+        self._retain_observation(observation, kind, valid=False, generation=generation)
 
     def _handle_publication_failure(
         self,
@@ -467,9 +592,12 @@ class MonitorDaemon:
         )
 
     def request_stop(self) -> None:
+        self._stop_requested = True
         with self._self_test_dispatch.lock:
             self._running = False
+            self._gate = Stopped()
             self._self_test_dispatch.revoke()
+        self._sampler.wake()
 
     def shutdown(self) -> None:
         if self._closed:
@@ -484,6 +612,7 @@ class MonitorDaemon:
         """Attempt every cleanup step and return the first cleanup failure."""
         first_error: BaseException | None = None
         steps = (
+            ("Sampler", self._sampler.join),
             ("Repository", self._repository.stop),
             ("Shutdown notification", lambda: self._notifier("STOPPING=1")),
         )
@@ -546,6 +675,7 @@ def build_daemon(
                 deadline_s=config.polling_interval / 2,
             ),
         )
+        exporter.set_fatal_callback(daemon.request_stop)
         repository.set_self_test_callback(daemon._maybe_run_quick_self_test)
         return daemon
     except BaseException:
@@ -577,7 +707,7 @@ def main() -> None:
         raise SystemExit(1) from exc
 
     def stop(_signum: int, _frame: object) -> None:
-        daemon.request_stop()
+        daemon._stop_requested = True
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)

@@ -1,6 +1,7 @@
 """Generated real repository/command/publication scenarios, shortest cases first."""
 
 import json
+import time
 from dataclasses import replace
 from itertools import product
 from threading import Event
@@ -14,7 +15,8 @@ import src.monitor as monitor
 from src.adapters.nut_telemetry import NutTelemetry
 from src.adapters.telemetry_jsonl import TelemetryJsonlWriter
 from src.domain.values import BlackoutKind
-from src.self_test_dispatch import DispatchOutcome
+from src.self_test_dispatch import DispatchOutcome, DispatchPhase
+from tests.monitor_steps import poll_once, run_poll_iteration
 from tests.repository_wait import wait_idle
 from tests.test_runtime_cutover import _daemon, _observation
 
@@ -38,6 +40,14 @@ def _assert_publications(daemon, first, second, expected):
     assert first.publication.virtual_status_token == status
     assert second.publication.virtual_status_token == status
     assert daemon._publisher.publications[-2:] == [first.publication, second.publication]
+
+
+def _wait_for_dispatch_result(daemon):
+    deadline = time.monotonic() + 3
+    while daemon._self_test_dispatch.phase != DispatchPhase.RESULT:
+        assert time.monotonic() < deadline
+        time.sleep(0.001)
+    assert wait_idle(daemon._repository, deadline - time.monotonic(), ready=False)
 
 
 @pytest.mark.parametrize(
@@ -69,21 +79,21 @@ def test_repository_command_then_two_publications(tmp_path, monkeypatch, mode, a
     daemon._first_valid_observation_monotonic_ns = 0
     try:
         assert wait_idle(daemon._repository, 3)
-        daemon.poll_once()
+        poll_once(daemon)
         assert entered.wait(3)
         assert len(TelemetryJsonlWriter(tmp_path).self_test_attempts()) == 1
         if mode == "stale":
-            daemon.poll_once()
+            poll_once(daemon)
         elif mode == "unhealthy":
             daemon._repository._fail("injected gap", permanent=True)
         release.set()
-        assert wait_idle(daemon._repository, 3, ready=False)
+        _wait_for_dispatch_result(daemon)
         if mode == "uncertain":
             assert daemon._self_test_dispatch.outcome == DispatchOutcome.UNCERTAIN
         if mode == "restart":
             daemon = _restart(tmp_path, daemon, cal, next_cal)
-        first = daemon.poll_once()
-        second = daemon.poll_once()
+        first = poll_once(daemon)
+        second = poll_once(daemon)
         expected = (
             BlackoutKind.BLACKOUT_TEST
             if mode == "success" and acquired >= 1200.5
@@ -92,9 +102,9 @@ def test_repository_command_then_two_publications(tmp_path, monkeypatch, mode, a
         _assert_publications(daemon, first, second, expected)
         if mode == "restart":
             assert wait_idle(daemon._repository, 3)
-            daemon.poll_once()
+            poll_once(daemon)
             assert wait_idle(daemon._repository, 3)
-            daemon.poll_once()
+            poll_once(daemon)
             assert wait_idle(daemon._repository, 3)
         assert command.call_count == (0 if mode in {"stale", "unhealthy"} else 1)
         assert len(TelemetryJsonlWriter(tmp_path).self_test_attempts()) == 1
@@ -112,8 +122,8 @@ def test_invalid_cal_keeps_raw_evidence_but_not_test_attribution(tmp_path):
     daemon.start()
     try:
         assert wait_idle(daemon._repository, 3)
-        assert daemon._run_poll_iteration() == (True, False)
-        assert daemon.poll_once().publication.event_class == BlackoutKind.ONLINE
+        assert run_poll_iteration(daemon) == (True, False)
+        assert poll_once(daemon).publication.event_class == BlackoutKind.ONLINE
         assert wait_idle(daemon._repository, 3)
     finally:
         daemon.shutdown()
@@ -153,4 +163,4 @@ def test_response_spanning_attribution_boundary_is_real(tmp_path, monkeypatch, b
     daemon = _daemon(tmp_path, (observation,))
     daemon._attribution.success(11.0)
     monkeypatch.setattr(safety, "runtime_minutes", lambda *_args: 3.0)
-    assert daemon.poll_once().publication.virtual_status_token == "OB DISCHRG LB"
+    assert poll_once(daemon).publication.virtual_status_token == "OB DISCHRG LB"

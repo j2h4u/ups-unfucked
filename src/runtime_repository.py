@@ -50,6 +50,7 @@ class RuntimeRepository:
         self._clear_error = clear_error
         self._restore_recharge = restore_recharge
         self._callback = None
+        self._deferred: _Sample | None = None
         self._tracker = EpisodeTracker(silent_window_sec=config.ema_window_sec)
         self._lock = threading.Lock()
         self._queue: queue.Queue[_Sample] = queue.Queue(maxsize=3600)
@@ -89,23 +90,22 @@ class RuntimeRepository:
         self, observation: PhysicalObservation, kind: BlackoutKind, generation: int, valid: bool
     ) -> None:
         with self._lock:
-            update = self._tracker.observe(observation, kind)
-            if {"OB", "CAL"} & set(observation.raw_status.split()):
-                self._remember_activity(observation.wall_time_utc)
-            try:
-                if not self._started or self._phase is _Phase.STOPPED:
-                    raise queue.Full
-                self._queue.put_nowait(_Sample(observation, kind, generation, valid, update))
-            except queue.Full:
+            if not self._started or self._phase is _Phase.STOPPED or self._queue.full():
                 self.skipped += 1
                 self._gap = True
                 first_skip = self.skipped == 1
+                reason = (
+                    "storage worker stopped"
+                    if self._phase is _Phase.STOPPED
+                    else "storage queue full"
+                )
             else:
+                update = self._tracker.observe(observation, kind)
+                if {"OB", "CAL"} & set(observation.raw_status.split()):
+                    self._remember_activity(observation.wall_time_utc)
+                self._queue.put_nowait(_Sample(observation, kind, generation, valid, update))
                 first_skip = False
         if first_skip:
-            reason = (
-                "storage worker stopped" if self._phase is _Phase.STOPPED else "storage queue full"
-            )
             self._on_error(f"{reason}; samples skipped; learning disabled")
 
     def stop(self) -> None:
@@ -168,6 +168,9 @@ class RuntimeRepository:
             try:
                 item = self._queue.get(timeout=0.1)
             except queue.Empty:
+                feedback, records, retry_after = self._retry_callback(
+                    feedback, records, retry_after
+                )
                 continue
             update = (
                 tracker.observe(item.observation, item.kind)
@@ -321,16 +324,29 @@ class RuntimeRepository:
             self._history_ready = True
 
     def _run_callback(self, feedback, item: _Sample) -> None:
+        self._deferred = None
         if not self._stop.is_set() and self.learning_allowed and self._callback is not None:
             with self._lock:
                 activity = self._latest_activity
-            self._callback(
+            completed = self._callback(
                 item.observation,
                 item.kind,
                 item.generation,
                 item.valid,
                 (activity, lambda at: self._record_attempt(feedback, at)),
             )
+            if completed is False:
+                self._deferred = item
+
+    def _retry_callback(self, feedback, records, retry_after):
+        if feedback is None or self._deferred is None:
+            return feedback, records, retry_after
+        try:
+            self._run_callback(feedback, self._deferred)
+        except Exception as error:
+            self._fail(f"model feedback unavailable: {error}")
+            return None, None, time.monotonic() + _RETRY_SECONDS
+        return feedback, records, retry_after
 
     def _record_attempt(self, feedback, at: datetime) -> None:
         feedback.record_attempt(at)
