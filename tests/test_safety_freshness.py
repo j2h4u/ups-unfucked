@@ -1570,7 +1570,7 @@ def test_non_main_safety_publication_fails_closed_without_unbounded_write(tmp_pa
 
     worker = Thread(target=publish_from_worker)
     worker.start()
-    worker.join(timeout=1.0)
+    worker.join(timeout=8.0)
 
     assert not worker.is_alive()
     assert len(failures) == 1

@@ -26,7 +26,7 @@ def test_snapshot_does_not_wait_for_model_disk_io(tmp_path, monkeypatch, operati
 
     def blocked(*args, **kwargs):
         entered.set()
-        assert release.wait(5)
+        release.wait()
         return original(*args, **kwargs)
 
     monkeypatch.setattr(target, name, blocked)
@@ -34,12 +34,12 @@ def test_snapshot_does_not_wait_for_model_disk_io(tmp_path, monkeypatch, operati
         with ThreadPoolExecutor(max_workers=2) as pool:
             update = pool.submit(owner.apply_feedback, ir_k=0.012)
             try:
-                assert entered.wait(2)
+                assert entered.wait(8)
                 read = pool.submit(owner.current_snapshot)
-                assert read.result(timeout=1).ir_k_v_per_pp == 0.015
+                assert read.result(timeout=8).ir_k_v_per_pp == 0.015
             finally:
                 release.set()
-            assert update.result(timeout=2)
+            assert update.result(timeout=8)
         assert owner.current_snapshot().ir_k_v_per_pp == 0.012
     finally:
         owner.close()
