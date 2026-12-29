@@ -4,11 +4,19 @@ import os
 import stat
 import uuid
 from pathlib import Path
+from typing import Callable
 
 from src.adapters.atomic_cleanup import cleanup_atomic_publication
 
 
-def atomic_write_text(path: Path, text: str, *, mode: int, byte_limit: int) -> None:
+def atomic_write_text(
+    path: Path,
+    text: str,
+    *,
+    mode: int,
+    byte_limit: int,
+    before_replace: Callable[[], None] | None = None,
+) -> None:
     raw = text.encode("utf-8")
     if len(raw) > byte_limit:
         raise ValueError(f"publication exceeds {byte_limit} bytes")
@@ -40,6 +48,8 @@ def atomic_write_text(path: Path, text: str, *, mode: int, byte_limit: int) -> N
         os.fdatasync(descriptor)
         os.close(descriptor)
         descriptor = None
+        if before_replace is not None:
+            before_replace()
         os.replace(temporary, path)
         directory_fd = os.open(
             path.parent,

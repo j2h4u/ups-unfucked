@@ -26,6 +26,7 @@ from src.monitor import MonitorDaemon, RuntimeClocks, RuntimeDependencies
 from src.monitor_config import Config
 from src.runtime_repository import RuntimeRepository
 from src.virtual_ups_exporter import PollPublicationContext, VirtualUpsExporter
+from tests.monitor_steps import poll_once
 from tests.repository_wait import wait_idle
 from tests.test_runtime_cutover import _observation as physical_observation
 from tests.test_runtime_cutover import _Telemetry
@@ -372,14 +373,14 @@ def test_e2e_outage_is_recorded_and_virtual_status_recovers(nut_sandbox: NutSand
     daemon = _e2e_daemon(nut_sandbox, observations)
     daemon.start()
     try:
-        daemon.poll_once()
+        poll_once(daemon)
         nut_sandbox.write_config()
         nut_sandbox.start_driver()
         nut_sandbox.start_server()
         nut_sandbox.wait_for(lambda: nut_sandbox.status() == "OL", "initial virtual OL")
-        daemon.poll_once()
+        poll_once(daemon)
         nut_sandbox.wait_for(lambda: nut_sandbox.status() == "OB DISCHRG", "virtual OB")
-        daemon.poll_once()
+        poll_once(daemon)
         nut_sandbox.wait_for(lambda: nut_sandbox.status() == "OL", "recovered virtual OL")
         assert wait_idle(daemon._repository, 3)
     finally:
@@ -394,7 +395,7 @@ def test_e2e_low_reserve_reaches_safe_shutdown(nut_sandbox: NutSandbox) -> None:
     daemon = _e2e_daemon(nut_sandbox, (low,))
     daemon.start()
     try:
-        daemon.poll_once()
+        poll_once(daemon)
         nut_sandbox.write_config()
         nut_sandbox.start_driver()
         nut_sandbox.start_server()

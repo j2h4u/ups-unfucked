@@ -18,6 +18,7 @@ class PollPublicationContext:
     calculation: SafetyCalculation
     poll_latency_ms: float
     shutdown_threshold_minutes: int = 5
+    observed_at_monotonic: float | None = None
 
 
 def publication_grace_s(context: PollPublicationContext, baseline_s: float) -> float:

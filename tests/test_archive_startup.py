@@ -2,6 +2,7 @@
 
 import json
 import threading
+import time
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
@@ -19,6 +20,7 @@ from src.application.safety import SafetyInputs, calculate_safety
 from src.domain.values import BlackoutKind
 from src.monitor_config import Config
 from src.virtual_ups_exporter import PollPublicationContext, VirtualUpsExporter
+from tests.monitor_steps import run_poll_iteration
 from tests.repository_wait import wait_idle
 from tests.telemetry_sample import sample
 from tests.test_runtime_cutover import _observation as _runtime_observation
@@ -93,10 +95,10 @@ def test_monitor_failure_then_next_charge_uses_correct_baseline(tmp_path, invali
         monitor.RuntimeDependencies(Mock(read=read), _Model(), exporter, Mock()),
     )
     daemon._monotonic_clock = lambda: 0
-    assert daemon._run_poll_iteration() == (True, True)
-    assert daemon._run_poll_iteration() == (True, True)
-    assert daemon._run_poll_iteration() == (True, False)
-    assert daemon._run_poll_iteration() == (True, True)
+    assert run_poll_iteration(daemon) == (True, True)
+    assert run_poll_iteration(daemon) == (True, True)
+    assert run_poll_iteration(daemon) == (True, False)
+    assert run_poll_iteration(daemon) == (True, True)
     runtime = int(
         next(
             line.split(": ")[1]
@@ -106,7 +108,7 @@ def test_monitor_failure_then_next_charge_uses_correct_baseline(tmp_path, invali
     )
     assert (runtime == 0) is invalid_ob
     assert runtime == (0 if invalid_ob else 128)
-    assert daemon._run_poll_iteration() == (True, True)
+    assert run_poll_iteration(daemon) == (True, True)
     runtime = int(
         next(
             line.split(": ")[1]
@@ -192,7 +194,7 @@ def _assert_retained_outage(tmp_path: Path) -> None:
 def test_real_startup_publishes_while_archive_is_loading(tmp_path: Path, monkeypatch) -> None:
     _seed_model_and_outage(tmp_path)
     original_writer = runtime_repository.TelemetryJsonlWriter
-    entered, release, paused, resume = (threading.Event() for _ in range(4))
+    entered, release = (threading.Event() for _ in range(2))
 
     def blocked_writer(*args, **kwargs):
         entered.set()
@@ -207,33 +209,27 @@ def test_real_startup_publishes_while_archive_is_loading(tmp_path: Path, monkeyp
         )
         for i, status in enumerate(("OB DISCHRG", "OB DISCHRG", "OL CHRG"))
     )
-    monkeypatch.setattr(monitor, "NutTelemetry", lambda client: _Telemetry(observations))
+    monkeypatch.setattr(
+        monitor, "NutTelemetry", lambda client: _Telemetry((*observations, *observations[-1:] * 10))
+    )
     commands = []
     monkeypatch.setattr(monitor, "_run_quick_self_test", lambda *args: commands.append(True))
     daemon = monitor.build_daemon(Config(model_dir=tmp_path), virtual_ups_path=tmp_path / "ups.dev")
-    now = [0.0]
-    notifications, outputs = [], []
-    daemon._monotonic_clock = lambda: now[0]
+    notifications = []
     daemon._notifier = lambda message: notifications.append(message) or True
-
-    def sleep(seconds):
-        now[0] += seconds
-        outputs.append((tmp_path / "ups.dev").read_text())
-        if now[0] == 3:
-            paused.set()
-            assert resume.wait(10), "daemon was not resumed"
-
-    daemon._sleeper = sleep
     errors = []
 
     def control():
         try:
             assert entered.wait(3)
-            assert paused.wait(3), "safety polling waited for archive loading"
-            assert "ups.status: OB DISCHRG" in outputs[0]
-            assert "ups.status: OL" in outputs[-1]
+            path = tmp_path / "ups.dev"
+            for expected in ("ups.status: OB DISCHRG", "ups.status: OL"):
+                deadline = time.monotonic() + 4
+                while not path.exists() or expected not in path.read_text():
+                    assert time.monotonic() < deadline
+                    time.sleep(0.01)
             assert notifications.count("READY=1") == 1
-            assert notifications.count("WATCHDOG=1") == 3
+            assert notifications.count("WATCHDOG=1") >= 1
             release.set()
             assert wait_idle(daemon._repository, 8), "startup observations were not retained"
             _assert_retained_outage(tmp_path)
@@ -243,7 +239,6 @@ def test_real_startup_publishes_while_archive_is_loading(tmp_path: Path, monkeyp
         finally:
             daemon.request_stop()
             release.set()
-            resume.set()
 
     thread = threading.Thread(target=control)
     thread.start()

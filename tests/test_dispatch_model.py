@@ -12,6 +12,7 @@ from src.application.self_test_attribution import SelfTestAttribution
 from src.domain.safety_policy import decide_unlatched_safety_status
 from src.domain.values import BlackoutKind
 from src.self_test_dispatch import DispatchOutcome, DispatchPhase, SelfTestDispatch
+from tests.monitor_steps import poll_once
 from tests.test_runtime_cutover import _daemon, _observation
 
 
@@ -45,6 +46,7 @@ def test_bounded_attribution_sequences(tmp_path):
             for event in sequence:
                 episode, marker, expected = _step(episode, marker, event)
                 if event == "gap":
+                    daemon._reset_acquisition()
                     daemon._handle_poll_failure(OSError("gap"))
                     continue
                 status, acquired = {
@@ -75,8 +77,8 @@ def test_pre_completion_sample_changes_next_real_safety_decision(tmp_path):
     daemon = _daemon(tmp_path, observations)
     daemon._self_test_dispatch._monotonic = lambda: 11.0
     daemon._self_test_dispatch.start(lambda: daemon._self_test_dispatch.admit(lambda: True))
-    first = daemon.poll_once()
-    second = daemon.poll_once()
+    first = poll_once(daemon)
+    second = poll_once(daemon)
     assert first.calculation.event_class == BlackoutKind.BLACKOUT_REAL
     assert second.calculation.event_class == BlackoutKind.BLACKOUT_REAL
     assert decide_unlatched_safety_status(second.calculation.event_class, 3, 5) != (
@@ -93,9 +95,10 @@ def test_gap_during_test_makes_next_cal_real(tmp_path):
     daemon._publisher.handle_poll_failure = Mock()
     daemon._self_test_dispatch._monotonic = lambda: 11.0
     daemon._self_test_dispatch.start(lambda: daemon._self_test_dispatch.admit(lambda: True))
-    assert daemon.poll_once().calculation.event_class == BlackoutKind.BLACKOUT_TEST
+    assert poll_once(daemon).calculation.event_class == BlackoutKind.BLACKOUT_TEST
+    daemon._reset_acquisition()
     daemon._handle_poll_failure(OSError("gap"))
-    result = daemon.poll_once()
+    result = poll_once(daemon)
     assert result.calculation.event_class == BlackoutKind.BLACKOUT_REAL
     assert decide_unlatched_safety_status(result.calculation.event_class, 3, 5).modeled_lb
 

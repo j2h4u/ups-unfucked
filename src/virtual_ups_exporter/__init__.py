@@ -122,6 +122,9 @@ class VirtualUpsExporter:
         self._publication_deadline_s = publication_deadline_s
         self._monotonic_clock = monotonic_clock
         self._lock = Lock()
+        self._diagnostics_lock = Lock()
+        self._recharge_lock = Lock()
+        self._on_fatal: Callable[[], None] | None = None
         self._last_publication: SafetyPublication | None = None
         self._last_error: str | None = None
         self._poll_error: str | None = None
@@ -139,9 +142,13 @@ class VirtualUpsExporter:
         )
         self._recharge_join: _WaitingForLive | _WaitingForArchive | _Settled = _WaitingForLive()
 
+    def set_fatal_callback(self, callback: Callable[[], None]) -> None:
+        """Wire the sampler stop before starting the runtime."""
+        self._on_fatal = callback
+
     def restore_recharge_start(self, start: TrackingEvidence, last: TrackingEvidence) -> None:
         """Restore an archived charge only if it joins the current charge."""
-        with self._lock:
+        with self._recharge_lock:
             state = self._recharge_join
             if isinstance(state, _WaitingForLive):
                 self._recharge_join = _WaitingForLive((start, last))
@@ -192,8 +199,28 @@ class VirtualUpsExporter:
             raise ValueError("poll_latency_ms must be finite and non-negative")
         validate_shutdown_threshold_minutes(context.shutdown_threshold_minutes)
         publication = make_safety_publication(context.observation, context.calculation)
+        grace = max(
+            MIN_TELEMETRY_LOSS_GRACE_S,
+            publication_grace_s(context, self._max_publication_age_s),
+        )
         with self._lock:
             try:
+
+                def check_age() -> None:
+                    observed = context.observed_at_monotonic
+                    now = self._monotonic_clock()
+                    if observed is not None and (
+                        not math.isfinite(observed)
+                        or not math.isfinite(now)
+                        or now < observed
+                        or now - observed >= grace
+                    ):
+                        raise SafetyPublicationError(
+                            "physical observation expired before publication"
+                        )
+
+                if context.observed_at_monotonic is not None:
+                    check_age()
                 metrics = self._virtual_metrics(context, publication)
                 payload = "".join(
                     f"{key}: {_nut_value(value) if value is not None else ''}\n"
@@ -202,10 +229,11 @@ class VirtualUpsExporter:
                 _write_with_deadline(
                     self.virtual_ups_path,
                     payload,
-                    mode=0o644,
-                    byte_limit=MAX_VIRTUAL_UPS_BYTES,
                     deadline_s=self._publication_deadline_s,
+                    before_replace=check_age if context.observed_at_monotonic is not None else None,
                 )
+                if context.observed_at_monotonic is not None:
+                    check_age()
             except (OSError, ValueError, SafetyPublicationError) as exc:
                 self._mark_publication_failed(exc)
                 if isinstance(exc, SafetyPublicationError):
@@ -214,14 +242,12 @@ class VirtualUpsExporter:
                     f"virtual UPS publication failed: {self._last_error}"
                 ) from exc
             self._last_publication = publication
-            self._poll_error = None
-            self._refresh_error_locked()
+            self.clear_channel_error("poll")
             self._freshness_tracker.record_success(
-                self._monotonic_clock(),
-                max_age_s=max(
-                    MIN_TELEMETRY_LOSS_GRACE_S,
-                    publication_grace_s(context, self._max_publication_age_s),
-                ),
+                self._monotonic_clock()
+                if context.observed_at_monotonic is None
+                else context.observed_at_monotonic,
+                max_age_s=grace,
             )
             return publication
 
@@ -235,13 +261,8 @@ class VirtualUpsExporter:
     ) -> PublicationFreshness:
         """Apply grace then publish explicit low-battery fail-safe output."""
         with self._lock:
-            self._recharge_join = _Settled()
-            if observation is not None and {"OB", "CAL"}.intersection(
-                observation.raw_status.split()
-            ):
-                self._recharge_eta.reset()
-            self._poll_error = _bounded_error(error)
-            self._refresh_error_locked()
+            self.note_poll_interruption(observation)
+            self.record_channel_error("poll", error)
             if invalidate_reserve:
                 self._freshness_tracker.limit_to_baseline()
             freshness = self._freshness_locked(self._monotonic_clock() if now is None else now)
@@ -256,13 +277,13 @@ class VirtualUpsExporter:
             publication = self._last_publication
             if publication is not None and publication.virtual_lb_source is not None:
                 if freshness.state == PublicationFreshnessState.STALE_FAILED:
-                    self._recharge_eta.reset()
+                    self._reset_recharge()
                 return freshness
             if self._freshness_tracker.fail_safe_active:
                 return freshness
             if freshness.state == PublicationFreshnessState.TEMPORARILY_UNAVAILABLE:
                 return freshness
-            self._recharge_eta.reset()
+            self._reset_recharge()
             if not self._freshness_tracker.has_prior_publication and self._last_publication is None:
                 # An unavailable NUT endpoint cannot distinguish an upsd
                 # restart from a simultaneous blackout. Without one current
@@ -270,14 +291,12 @@ class VirtualUpsExporter:
                 # this process; synthetic LB would create a false shutdown.
                 self._freshness_tracker.mark_stale(fail_safe_active=False)
                 return self._freshness_locked(self._monotonic_clock() if now is None else now)
-            reason = freshness.reason or self._last_error or "poll unavailable"
+            reason = freshness.reason or "poll unavailable"
             payload = _fail_safe_payload(reason)
             try:
                 _write_with_deadline(
                     self.virtual_ups_path,
                     payload,
-                    mode=0o644,
-                    byte_limit=MAX_VIRTUAL_UPS_BYTES,
                     deadline_s=self._publication_deadline_s,
                 )
             except (OSError, ValueError, SafetyPublicationError) as exc:
@@ -292,6 +311,25 @@ class VirtualUpsExporter:
                 extra={"event_type": "safety_telemetry_loss_lb"},
             )
             return self._freshness_locked(self._monotonic_clock() if now is None else now)
+
+    def note_poll_interruption(self, observation: PhysicalObservation | None = None) -> None:
+        """Break recharge continuity without publishing a superseded poll failure."""
+        with self._recharge_lock:
+            self._recharge_join = _Settled()
+            if observation is not None and {"OB", "CAL"}.intersection(
+                observation.raw_status.split()
+            ):
+                self._recharge_eta.reset()
+
+    def note_recharge_boundary(self) -> None:
+        """Discard a charge cycle interrupted by a coalesced physical observation."""
+        with self._recharge_lock:
+            self._recharge_join = _Settled()
+            self._recharge_eta.reset()
+
+    def _reset_recharge(self) -> None:
+        with self._recharge_lock:
+            self._recharge_eta.reset()
 
     def freshness(self, *, now: float | None = None) -> PublicationFreshness:
         """Return the typed freshness state without performing I/O."""
@@ -310,13 +348,14 @@ class VirtualUpsExporter:
 
     def record_channel_error(self, channel: str, error: BaseException | str) -> None:
         """Latch one bounded error channel without touching unrelated channels."""
-        with self._lock:
-            self._set_channel_error_locked(channel, _bounded_error(error))
+        bounded_error = _bounded_error(error)
+        with self._diagnostics_lock:
+            self._set_channel_error_locked(channel, bounded_error)
             self._refresh_error_locked()
 
     def clear_channel_error(self, channel: str) -> None:
         """Clear only the named channel after its explicit recovery condition."""
-        with self._lock:
+        with self._diagnostics_lock:
             self._set_channel_error_locked(channel, None)
             self._refresh_error_locked()
 
@@ -349,8 +388,9 @@ class VirtualUpsExporter:
         raw_status = set(observation.raw_status.split())
         charge_percent: float | int | None = calculation.charge_percent
         runtime_seconds: int | None = max(0, round(calculation.runtime_minutes * 60.0))
-        self._observe_recharge_for_restore(observation)
-        recharge_eta_seconds = self._recharge_eta.estimate_seconds(observation)
+        with self._recharge_lock:
+            self._observe_recharge_for_restore(observation)
+            recharge_eta_seconds = self._recharge_eta.estimate_seconds(observation)
         online = "OL" in raw_status and not raw_status.intersection({"OB", "CAL"})
         if online and "CHRG" in raw_status and "DISCHRG" not in raw_status:
             # Charger voltage is not open-circuit battery voltage, so the
@@ -392,16 +432,22 @@ class VirtualUpsExporter:
         return metrics
 
     def _freshness_locked(self, now: float) -> PublicationFreshness:
+        with self._diagnostics_lock:
+            last_error = _bounded_text(self._last_error)
         return self._freshness_tracker.evaluate(
             now,
-            last_error=_bounded_text(self._last_error),
+            last_error=last_error,
             has_current_publication=self._last_publication is not None,
         )
 
     def _mark_publication_failed(self, error: BaseException) -> None:
-        self._poll_error = _bounded_error(error)
-        self._refresh_error_locked()
+        self.record_channel_error("poll", error)
         self._freshness_tracker.mark_stale(fail_safe_active=False)
+        if self._on_fatal is not None:
+            try:
+                self._on_fatal()
+            except Exception:
+                logger.exception("Fatal publication callback failed")
         try:
             _run_with_deadline(
                 self._invalidate_output_locked,
@@ -409,8 +455,7 @@ class VirtualUpsExporter:
                 operation_name="publication invalidation",
             )
         except (OSError, SafetyPublicationError) as cleanup_error:
-            self._poll_error = _bounded_error(cleanup_error)
-            self._refresh_error_locked()
+            self.record_channel_error("poll", cleanup_error)
 
     def _refresh_error_locked(self) -> None:
         self._last_error = next(
@@ -461,13 +506,18 @@ def _write_with_deadline(
     path: Path,
     text: str,
     *,
-    mode: int,
-    byte_limit: int,
     deadline_s: float,
+    before_replace: Callable[[], None] | None = None,
 ) -> None:
     """Bound the synchronous publication path on the poll thread."""
     _run_with_deadline(
-        lambda: _atomic_write_text(path, text, mode=mode, byte_limit=byte_limit),
+        lambda: _atomic_write_text(
+            path,
+            text,
+            mode=0o644,
+            byte_limit=MAX_VIRTUAL_UPS_BYTES,
+            **({"before_replace": before_replace} if before_replace is not None else {}),
+        ),
         deadline_s=deadline_s,
         operation_name="publication write",
     )

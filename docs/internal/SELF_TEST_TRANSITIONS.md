@@ -8,6 +8,12 @@ not evidence that the command ran.
 Dispatch starts idle. Starting moves it to preparing; the last permission check
 under the dispatch lock moves preparing to admitted. Poll generation changes and
 stop take the same lock. The command and credential I/O run without that lock.
+The archive worker offers a candidate after completing its selected storage work
+(which can select no raw rows for quiet online operation). The current acquisition
+must also be in `ConfirmedPublication`, with the same generation and a deadline
+derived from observation time. A candidate whose publication is still pending can
+be retried without blocking acquisition or publication. Final command admission
+rechecks the generation, freshness, and running state after preflight.
 An error before admission is cancelled; an error after admission is uncertain;
 only admitted completion is successful. Any outcome enters result, and collecting
 it returns to idle once. Revocation suppresses the success evidence, including
@@ -36,6 +42,15 @@ lower timestamp bound; the model expects REAL where that mutant returns TEST.
 The real-poll regression checks the next CAL and the resulting reserve policy.
 These finite checks do not prove arbitrary clock values, thread schedules,
 repository readiness synchronization, disk durability, or model-code equivalence.
+
+The normal `just typecheck` gate checks the production publication signatures:
+legal confirmation and admission are accepted, and five wrong-state calls must
+each still produce their expected argument type error. The fixture makes an
+unnecessary expected-error annotation fail. The bounded model in
+`tests/test_publication_gate.py` visits all 2,401 length-four traces and their
+prefixes over acquisition, archive completion, publication, old callbacks,
+expiry, and stop. It checks the local gate; separate runtime tests check
+concurrent ownership and filesystem timing.
 
 `uv run pytest -q tests/test_dispatch_composite.py` additionally generates ten
 real repository-to-publication scenarios: success, stale generation, lost

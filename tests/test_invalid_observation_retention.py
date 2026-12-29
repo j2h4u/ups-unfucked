@@ -11,6 +11,7 @@ from src.monitor import MonitorDaemon, RuntimeDependencies
 from src.monitor_config import Config
 from src.runtime_repository import RuntimeRepository
 from src.virtual_ups_exporter import SafetyPublicationError
+from tests.monitor_steps import poll_once, run_poll_iteration
 from tests.repository_wait import wait_idle
 from tests.test_runtime_cutover import _Model, _observation, _Publisher, _Telemetry
 
@@ -43,7 +44,7 @@ def _real_daemon(tmp_path, observations, error_event):
 
 
 @pytest.mark.parametrize("status", ["OB DISCHRG", "OL"])
-def test_invalid_measurement_retains_physical_status_after_failure_handling(tmp_path, status):
+def test_invalid_measurement_retains_physical_status_before_failure_handling(tmp_path, status):
     observation = replace(_observation(status, 80.0), battery_voltage_v=None)
     writer = Mock()
     daemon = _fake_daemon(tmp_path, (observation,), writer)
@@ -52,13 +53,13 @@ def test_invalid_measurement_retains_physical_status_after_failure_handling(tmp_
     order.attach_mock(daemon._publisher.handle_poll_failure, "failure")
     order.attach_mock(writer.observe, "observe")
 
-    assert daemon._run_poll_iteration() == (True, False)
-    assert [call[0] for call in order.mock_calls] == ["failure", "observe"]
+    assert run_poll_iteration(daemon) == (True, False)
+    assert [call[0] for call in order.mock_calls] == ["observe", "failure"]
     assert writer.observe.call_args.args[0] == observation
     assert writer.observe.call_args.args[3] is False
 
 
-def test_run_preserves_publication_failure_when_invalid_ob_retention_also_fails(tmp_path):
+def test_run_stops_when_invalid_ob_retention_fails(tmp_path):
     observation = replace(_observation("OB", 80.0), battery_voltage_v=None)
     repository = Mock()
     repository.observe.side_effect = RuntimeError("retain failed")
@@ -67,11 +68,10 @@ def test_run_preserves_publication_failure_when_invalid_ob_retention_also_fails(
     daemon._publisher.handle_poll_failure = Mock(side_effect=failure)
     daemon._notifier = Mock()
 
-    with pytest.raises(SafetyPublicationError, match="synthetic write failed") as caught:
+    with pytest.raises(RuntimeError, match="retain failed"):
         daemon.run()
 
-    assert caught.value is failure
-    assert any("retain failed" in note for note in failure.__notes__)
+    daemon._publisher.handle_poll_failure.assert_not_called()
     repository.observe.assert_called_once()
     repository.stop.assert_called_once()
     assert daemon._notifier.call_args_list == [(("STOPPING=1",), {})]
@@ -85,8 +85,41 @@ def test_invalid_ob_retention_failure_surfaces_after_successful_failure_handling
     daemon._publisher.handle_poll_failure = Mock()
 
     with pytest.raises(RuntimeError, match="retain failed"):
-        daemon._run_poll_iteration()
+        run_poll_iteration(daemon)
     repository.observe.assert_called_once()
+
+
+def test_model_snapshot_failure_retains_sample_and_runs_poll_loss_handling(tmp_path):
+    observation = _observation("OB", 80.0)
+    repository = Mock()
+    daemon = _fake_daemon(tmp_path, (observation,), repository)
+    daemon._model.current_snapshot = Mock(side_effect=OSError("model unavailable"))
+    daemon._publisher.handle_poll_failure = Mock()
+
+    assert run_poll_iteration(daemon) == (True, False)
+    repository.observe.assert_called_once()
+    assert repository.observe.call_args.args[0] == observation
+    daemon._publisher.handle_poll_failure.assert_called_once()
+
+
+@pytest.mark.parametrize("mode", ["invalid", "missing"])
+def test_failed_fail_safe_is_invalidated_and_logged_once(tmp_path, caplog, mode):
+    observation = replace(_observation("OB", 80.0), battery_voltage_v=None)
+    repository = Mock()
+    daemon = _fake_daemon(tmp_path, (observation,), repository)
+    if mode == "missing":
+        daemon._telemetry.read = Mock(side_effect=OSError("lost read"))
+    daemon._publisher.handle_poll_failure = Mock(side_effect=SafetyPublicationError("write failed"))
+    daemon._publisher.invalidate_output = Mock()
+
+    with pytest.raises(SafetyPublicationError, match="write failed"):
+        run_poll_iteration(daemon)
+
+    daemon._publisher.invalidate_output.assert_called_once()
+    events = [getattr(record, "event_type", None) for record in caplog.records]
+    assert events.count("safety_fail_safe_failed") == 1
+    assert "safety_publication_failed" not in events
+    assert repository.observe.call_count == (mode == "invalid")
 
 
 def test_invalid_ob_and_ol_are_written_to_real_journal(tmp_path):
@@ -95,8 +128,8 @@ def test_invalid_ob_and_ol_are_written_to_real_journal(tmp_path):
     daemon, repository = _real_daemon(tmp_path, (outage, online), Event())
     try:
         assert wait_idle(repository, 3)
-        assert daemon._run_poll_iteration() == (True, False)
-        assert daemon._run_poll_iteration() == (True, False)
+        assert run_poll_iteration(daemon) == (True, False)
+        assert run_poll_iteration(daemon) == (True, False)
         assert wait_idle(repository, 3)
     finally:
         daemon.shutdown()
@@ -111,9 +144,9 @@ def test_sustained_raw_low_reserve_is_confirmed_after_two_seconds(tmp_path):
     daemon._ema = Mock(voltage=13.3, load=20.0)
     daemon._monotonic_clock = Mock(side_effect=[0, 0, 0, 1, 1, 1, 2, 2, 2])
 
-    assert not daemon.poll_once().calculation.next_latch.virtual_lb
-    assert not daemon.poll_once().calculation.next_latch.virtual_lb
-    assert daemon.poll_once().calculation.next_latch.virtual_lb
+    assert not poll_once(daemon).calculation.next_latch.virtual_lb
+    assert not poll_once(daemon).calculation.next_latch.virtual_lb
+    assert poll_once(daemon).calculation.next_latch.virtual_lb
 
 
 def test_raw_low_transient_does_not_latch(tmp_path):
@@ -124,8 +157,8 @@ def test_raw_low_transient_does_not_latch(tmp_path):
     daemon._ema = Mock(voltage=13.3, load=20.0)
     daemon._monotonic_clock = Mock(return_value=0)
 
-    assert not daemon.poll_once().calculation.next_latch.virtual_lb
-    assert not daemon.poll_once().calculation.next_latch.virtual_lb
+    assert not poll_once(daemon).calculation.next_latch.virtual_lb
+    assert not poll_once(daemon).calculation.next_latch.virtual_lb
 
 
 def test_latch_survives_restart_until_online(tmp_path):
@@ -135,12 +168,12 @@ def test_latch_survives_restart_until_online(tmp_path):
     online = _observation("OL", 80.0)
     writer = Mock()
     first = _fake_daemon(tmp_path, (low,), writer, latch_path=path)
-    assert first.poll_once().calculation.next_latch.virtual_lb
+    assert poll_once(first).calculation.next_latch.virtual_lb
     assert path.exists()
 
     restarted = _fake_daemon(tmp_path, (normal, online), writer, latch_path=path)
-    assert restarted.poll_once().calculation.next_latch.virtual_lb
-    assert not restarted.poll_once().calculation.next_latch.virtual_lb
+    assert poll_once(restarted).calculation.next_latch.virtual_lb
+    assert not poll_once(restarted).calculation.next_latch.virtual_lb
     assert not path.exists()
 
 
@@ -150,7 +183,7 @@ def test_latch_write_failure_does_not_prevent_publication(tmp_path, monkeypatch)
     daemon = _fake_daemon(tmp_path, (low,), writer, latch_path=tmp_path / "ups.dev.latch")
     monkeypatch.setattr("src.latch_storage.atomic_write_text", Mock(side_effect=OSError("failed")))
 
-    assert daemon.poll_once().publication.virtual_status_token == "OB DISCHRG LB"
+    assert poll_once(daemon).publication.virtual_status_token == "OB DISCHRG LB"
     assert len(daemon._publisher.publications) == 1
 
 
@@ -231,7 +264,7 @@ def test_torn_live_journal_does_not_stop_safety_poll(tmp_path):
     try:
         assert wait_idle(repository, 3)
         path.write_text('{"torn":', encoding="utf-8")
-        assert daemon._run_poll_iteration() == (True, True)
+        assert run_poll_iteration(daemon) == (True, True)
         assert error_event.wait(3)
         assert len(daemon._publisher.publications) == 1
         assert daemon._publisher.channels[-1][0] == "storage"
@@ -248,9 +281,9 @@ def test_poll_failure_breaks_raw_low_confirmation(tmp_path):
     daemon._ema = Mock(voltage=13.3, load=20.0)
     daemon._monotonic_clock = Mock(return_value=0)
 
-    assert daemon._run_poll_iteration() == (True, True)
+    assert run_poll_iteration(daemon) == (True, True)
     daemon._monotonic_clock.return_value = 1
-    assert daemon._run_poll_iteration() == (True, False)
+    assert run_poll_iteration(daemon) == (True, False)
     daemon._monotonic_clock.return_value = 4
-    assert daemon._run_poll_iteration() == (True, True)
+    assert run_poll_iteration(daemon) == (True, True)
     assert not daemon._latch.virtual_lb

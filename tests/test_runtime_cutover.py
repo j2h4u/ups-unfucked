@@ -25,6 +25,7 @@ from src.monitor_config import Config
 from src.runtime_feedback import RuntimeFeedback
 from src.runtime_repository import RuntimeRepository
 from src.virtual_ups_exporter import PollPublicationContext
+from tests.monitor_steps import poll_once, run_poll_iteration
 from tests.repository_wait import wait_idle
 from tests.telemetry_sample import sample
 
@@ -131,6 +132,12 @@ class _Publisher:
     def invalidate_output(self) -> None:
         return None
 
+    def note_poll_interruption(self, observation=None) -> None:
+        del observation
+
+    def note_recharge_boundary(self) -> None:
+        return None
+
     def handle_poll_failure(
         self,
         _error: BaseException,
@@ -203,7 +210,7 @@ def test_safety_publication_is_followed_by_minimal_telemetry(tmp_path: Path) -> 
     daemon.start()
     try:
         for _ in range(5):
-            daemon.poll_once()
+            poll_once(daemon)
         assert wait_idle(daemon._repository, 3)
     finally:
         daemon.shutdown()
@@ -229,7 +236,7 @@ def test_poll_recovery_is_logged_once_after_repeated_failures(tmp_path: Path, ca
 
     daemon.start()
     try:
-        results = [daemon._run_poll_iteration() for _ in range(5)]
+        results = [run_poll_iteration(daemon) for _ in range(5)]
     finally:
         daemon.shutdown()
     assert results == [
@@ -270,7 +277,7 @@ def test_first_poll_failure_logs_recovery_without_ready(tmp_path: Path, caplog) 
 
     daemon.start()
     try:
-        results = [daemon._run_poll_iteration() for _ in range(3)]
+        results = [run_poll_iteration(daemon) for _ in range(3)]
     finally:
         daemon.shutdown()
     assert results == [
@@ -343,7 +350,7 @@ def test_one_closed_natural_blackout_only_persists_observation(
     try:
         assert wait_idle(daemon._repository, 3)
         for _ in observations:
-            daemon.poll_once()
+            poll_once(daemon)
         assert wait_idle(daemon._repository, 3)
     finally:
         daemon.shutdown()
@@ -395,8 +402,8 @@ def test_failed_feedback_replays_durable_episode_on_next_poll(tmp_path: Path, mo
     daemon.start()
     try:
         assert wait_idle(daemon._repository, 3)
-        daemon.poll_once()
-        daemon.poll_once()
+        poll_once(daemon)
+        poll_once(daemon)
         assert recovered.wait(3)
         assert wait_idle(daemon._repository, 3)
     finally:
@@ -455,12 +462,12 @@ def test_corrupt_history_is_not_rescanned_each_poll_and_recovers(tmp_path, monke
         assert reads["telemetry.jsonl"] == 1
         initial = reads.copy()
         for _ in range(10):
-            daemon.poll_once()
+            poll_once(daemon)
         assert wait_idle(daemon._repository, 3, ready=False)
         assert reads == initial
         history.write_text("")
         now[0] += 31
-        daemon.poll_once()
+        poll_once(daemon)
         assert recovered.wait(3)
         assert wait_idle(daemon._repository, 3)
     finally:
@@ -544,7 +551,7 @@ def test_telemetry_storage_error_is_health_only(tmp_path: Path, monkeypatch) -> 
     daemon.start()
     try:
         assert wait_idle(daemon._repository, 3)
-        result = daemon.poll_once()
+        result = poll_once(daemon)
         assert failed.wait(3)
     finally:
         daemon.shutdown()
@@ -588,7 +595,7 @@ def self_test_daemon(tmp_path):
 
 
 def _self_test_poll(daemon):
-    result = daemon.poll_once()
+    result = poll_once(daemon)
     assert wait_idle(daemon._repository, 3)
     return result
 
@@ -686,8 +693,8 @@ def test_quick_self_test_skips_malformed_telemetry_without_affecting_publication
         ready=False,
     )
 
-    result = daemon.poll_once()
-    result = daemon.poll_once()
+    result = poll_once(daemon)
+    result = poll_once(daemon)
     _wait_storage_error(daemon)
 
     command.assert_not_called()
@@ -913,12 +920,12 @@ def test_quick_test_skips_when_attempt_cannot_be_safely_dispatched(
     elif failure == "stopping":
         daemon.request_stop()
     if failure == "invalid_history":
-        daemon.poll_once()
-        daemon.poll_once()
+        poll_once(daemon)
+        poll_once(daemon)
     else:
         _self_test_poll(daemon)
         if failure == "sync":
-            daemon.poll_once()
+            poll_once(daemon)
         else:
             _self_test_poll(daemon)
     if failure in {"invalid_history", "sync"}:
