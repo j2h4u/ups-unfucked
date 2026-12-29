@@ -29,8 +29,6 @@ ExecStartPre=-/usr/bin/unlink /run/ups-battery-monitor/ups-virtual.dev
 ExecStopPost=-/usr/bin/unlink /run/ups-battery-monitor/ups-virtual.dev
 Restart=on-failure
 RestartSec=10
-# Keep the monitor's pages resident when the host is under memory pressure.
-MemoryLow=16M
 # NUT/output outages are degraded operation; Type=notify must not restart the
 # daemon merely because its first successful READY notification is delayed.
 TimeoutStartSec=0
