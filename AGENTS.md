@@ -19,6 +19,13 @@ The test quality gate is per-function CRAP score, with a maximum of 30. Coverage
 as an input to CRAP; there is no repository-wide coverage percentage target. Prefer tests for risky
 branches or a simpler function over padding coverage with low-value assertions.
 
+Template parity reference: python-docker-service-template at 56558a8. This service runs from a
+systemd-managed checkout, not a Docker image or wheel; retain installer tests for that deployment.
+Ruff enforces structural complexity instead of a separate Radon gate. Type checking covers production,
+scripts, and selected tests in `tests/typecheck`; mutation testing is not configured. Do not weaken
+existing rules to imitate the template.
+Remaining template parity work is tracked in WGR UPS-60.
+
 Current runtime boundaries and telemetry contracts are summarized in
 [`docs/internal/CONTEXT.md`](docs/internal/CONTEXT.md).
 The two retained decisions explain why discharge is not battery treatment and why outage evidence

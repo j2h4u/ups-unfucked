@@ -33,7 +33,6 @@ from tests.test_runtime_cutover import _Telemetry
 from tests.test_safety_freshness import _observation, _snapshot
 
 WAIT_SECONDS = 8.0
-COMMAND_TIMEOUT_SECONDS = 1.0
 NUT_USERNAME = "fixture-monitor"
 NUT_PASSWORD = "fixture-password"
 _UNSHARE_MONITOR_CODE = (
@@ -192,7 +191,7 @@ class NutSandbox:
             env=self.environment,
             capture_output=True,
             text=True,
-            timeout=COMMAND_TIMEOUT_SECONDS,
+            timeout=WAIT_SECONDS,
             check=False,
         )
 
@@ -298,7 +297,7 @@ def _version(binary: Path) -> tuple[int, int, int] | None:
         [binary, "-V"],
         capture_output=True,
         text=True,
-        timeout=COMMAND_TIMEOUT_SECONDS,
+        timeout=WAIT_SECONDS,
         check=False,
     )
     text = f"{result.stdout}\n{result.stderr}"

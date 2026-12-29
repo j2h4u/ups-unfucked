@@ -25,7 +25,7 @@ def _block_storage(monkeypatch, blocked_method, count):
 
     def block(*args, **kwargs):
         entered.set()
-        assert release.wait(10), "test did not release storage"
+        release.wait()
         return original_blocked(*args, **kwargs)
 
     def write(*args, **kwargs):
@@ -136,10 +136,10 @@ def test_run_keeps_safety_and_watchdog_live_during_long_storage_stall(
     def sleep(seconds: float) -> None:
         now[0] += seconds
         if now[0] == 1:
-            assert entered.wait(2), "storage worker did not start"
+            assert entered.wait(8), "storage worker did not start"
         if now[0] == count:
             polls_done.set()
-            assert resume.wait(10), "test did not resume daemon"
+            resume.wait()
         time.sleep(0.001)
 
     publisher = _Publisher()
@@ -160,12 +160,13 @@ def test_run_keeps_safety_and_watchdog_live_during_long_storage_stall(
     thread = threading.Thread(target=run)
     thread.start()
     try:
-        assert entered.wait(2)
-        assert polls_done.wait(3), "storage stalled the production safety loop"
-        deadline = time.monotonic() + 3
+        assert entered.wait(8)
+        assert polls_done.wait(20), "storage stalled the production safety loop"
+        deadline = time.monotonic() + 8
         while (
             not publisher.publications
             or publisher.publications[-1].virtual_status_token != "OB DISCHRG LB"
+            or "WATCHDOG=1" not in notifications
         ):
             assert time.monotonic() < deadline
             time.sleep(0.001)

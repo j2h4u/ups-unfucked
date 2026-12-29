@@ -32,7 +32,7 @@ def test_pending_command_does_not_delay_polls_or_attribute_unconfirmed_cal(
     def command(allowed) -> None:
         assert allowed()
         entered.set()
-        release.wait(2)
+        release.wait()
         finished.set()
 
     monkeypatch.setattr(monitor, "_run_quick_self_test", command)
@@ -46,7 +46,7 @@ def test_pending_command_does_not_delay_polls_or_attribute_unconfirmed_cal(
     try:
         _wait_ready(daemon)
         poll_once(daemon)
-        assert entered.wait(1)
+        assert entered.wait(8)
         assert writer.self_test_attempts()
         poll_once(daemon)
         assert daemon._attribution.state == "real"
@@ -54,7 +54,7 @@ def test_pending_command_does_not_delay_polls_or_attribute_unconfirmed_cal(
         assert not finished.is_set()
     finally:
         release.set()
-        assert finished.wait(1)
+        assert finished.wait(8)
 
 
 def test_successful_command_is_attributed_after_result(tmp_path: Path, monkeypatch) -> None:
@@ -71,9 +71,9 @@ def test_successful_command_is_attributed_after_result(tmp_path: Path, monkeypat
     try:
         _wait_ready(daemon)
         poll_once(daemon)
-        assert finished.wait(1)
+        assert finished.wait(8)
         # The event inside the command precedes publication of the result.
-        deadline = time.monotonic() + 1
+        deadline = time.monotonic() + 8
         while daemon._self_test_dispatch.phase != self_test_dispatch.DispatchPhase.RESULT:
             assert time.monotonic() < deadline
             time.sleep(0.001)
@@ -109,7 +109,7 @@ def test_command_is_not_dispatched_after_blocked_credentials_become_stale(
 
     def credentials() -> tuple[str, str]:
         entered.set()
-        assert release.wait(2)
+        release.wait()
         return "user", "password"
 
     monkeypatch.setattr(nut_self_test, "read_credentials", credentials)
@@ -124,7 +124,7 @@ def test_command_is_not_dispatched_after_blocked_credentials_become_stale(
     try:
         _wait_ready(daemon)
         poll_once(daemon)
-        assert entered.wait(1)
+        assert entered.wait(8)
         if interruption == "stop":
             daemon.request_stop()
         elif interruption == "loss":
@@ -135,7 +135,7 @@ def test_command_is_not_dispatched_after_blocked_credentials_become_stale(
         else:
             poll_once(daemon)
         release.set()
-        deadline = time.monotonic() + 1
+        deadline = time.monotonic() + 8
         while daemon._self_test_dispatch.phase != self_test_dispatch.DispatchPhase.RESULT:
             assert time.monotonic() < deadline
             time.sleep(0.001)

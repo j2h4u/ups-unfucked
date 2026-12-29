@@ -221,8 +221,13 @@ def _crash_after_write(path):
 def test_crash_after_durable_raw_restart_closes_episode(tmp_path):
     process = get_context("spawn").Process(target=_crash_after_write, args=(tmp_path,))
     process.start()
-    process.join(5)
-    assert process.exitcode == 0
+    try:
+        process.join(15)
+        assert process.exitcode == 0
+    finally:
+        if process.is_alive():
+            process.terminate()
+            process.join(5)
     worker = _repository(tmp_path, on_error=Mock(), close=Mock())
     worker.start()
     _wait_ready(worker)

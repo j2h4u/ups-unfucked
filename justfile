@@ -5,9 +5,14 @@ default:
 model-eval state_dir="":
     uv run python -m scripts.model_eval {{ if state_dir == "" { "" } else { quote(state_dir) } }}
 
-# Mirror CI (.github/workflows/ci.yml) exactly — green here ⟺ green in CI. Run before every push.
-# (CI also runs the test job across the 3.13 + 3.14 matrix; locally it's whatever uv resolves.)
-check: fmt-check lint source-spans architecture typecheck deadcode test-quality
+# Mirror CI checks; CI uses Python 3.13, while locally uv selects the interpreter.
+check: lock-check compile fmt-check lint source-spans architecture typecheck deadcode test-quality
+
+lock-check:
+    uv lock --check
+
+compile:
+    uv run python -m compileall -q src scripts tests
 
 # Check formatting without writing
 fmt-check:
@@ -28,7 +33,7 @@ architecture:
     uv run tach check
     uv run tach check --exact
 
-# Static type checking (src + scripts, per pyproject [tool.pyright].include)
+# Static type checking (src, scripts, and selected tests/typecheck fixtures).
 typecheck:
     uv run pyright
 
